@@ -1,6 +1,9 @@
 const knowledgeBaseModel = require("../models/knowledge-base.model");
 const knowledgeSourceModel = require("../models/knowledge-source.model");
 const cloudinaryService = require("../services/cloudinary.service");
+const {
+  extractKnowledgeDocument,
+} = require("../services/document-extraction.service");
 const { createHttpError } = require("../utils/http-error");
 
 const sourceTypes = new Set(["website", "document", "table", "text"]);
@@ -26,7 +29,22 @@ function getCloudinaryAsset(source) {
   };
 }
 
-function normalizeSourcePayload(payload, file, existingSource = null) {
+function getDocumentExtractionError(extraction) {
+  if (!extraction || extraction.metadata?.status === "extracted") {
+    return undefined;
+  }
+
+  if (getString(extraction.text)) {
+    return undefined;
+  }
+
+  return (
+    extraction.metadata?.error ||
+    "No readable text was extracted from this file."
+  );
+}
+
+async function normalizeSourcePayload(payload, file, existingSource = null) {
   const type = getString(payload.type);
 
   if (!sourceTypes.has(type)) {
@@ -75,16 +93,38 @@ function normalizeSourcePayload(payload, file, existingSource = null) {
       throw createHttpError(400, "Document file is required.");
     }
 
+    const extraction = file
+      ? await extractKnowledgeDocument(file)
+      : {
+          text: getString(existingSource?.data?.extractedText),
+          metadata: existingSource?.data?.extraction || null,
+        };
+    const hasExtractionState = Boolean(
+      file ||
+        existingSource?.data?.extraction ||
+        getString(existingSource?.data?.extractedText),
+    );
+    const extractionError = hasExtractionState
+      ? getDocumentExtractionError(extraction)
+      : existingSource?.data?.error;
+
     return {
       type,
       name,
       mode,
-      status: "ready",
+      status: hasExtractionState
+        ? extractionError
+          ? "failed"
+          : "ready"
+        : existingSource?.status || "ready",
       data: {
         fileName,
         fileSize,
         fileType,
         progress: 100,
+        extractedText: extraction.text || "",
+        extraction: extraction.metadata || null,
+        error: extractionError,
       },
     };
   }
@@ -244,7 +284,7 @@ async function createSource(req, res, next) {
 
   try {
     const payload = parsePayload(req);
-    const sourcePayload = normalizeSourcePayload(payload, req.file);
+    const sourcePayload = await normalizeSourcePayload(payload, req.file);
 
     if (sourcePayload.type === "document") {
       if (!req.file) {
@@ -287,7 +327,7 @@ async function updateSource(req, res, next) {
   try {
     const knowledgeBaseId = req.params.knowledgeBaseId;
     const sourceId = req.params.sourceId;
-    const existingSource = await knowledgeSourceModel.getSource(
+    const existingSource = await knowledgeSourceModel.getSourceForMutation(
       req.accountId,
       req.workspaceId,
       knowledgeBaseId,
@@ -299,7 +339,11 @@ async function updateSource(req, res, next) {
     }
 
     const payload = parsePayload(req);
-    const sourcePayload = normalizeSourcePayload(payload, req.file, existingSource);
+    const sourcePayload = await normalizeSourcePayload(
+      payload,
+      req.file,
+      existingSource,
+    );
     const previousAsset = getCloudinaryAsset(existingSource);
     let nextAsset = previousAsset.publicId ? previousAsset : null;
 

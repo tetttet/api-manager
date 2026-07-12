@@ -5,7 +5,7 @@ const { generateGroqChatCompletion } = require("./groq-chat.service");
 const { sendTelegramMessage } = require("./telegram-api.service");
 
 const uuidPattern =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{12}$/i;
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const telegramMaxMessageLength = 4096;
 const safeTelegramMessageLength = 3900;
 const estimatedCharsPerToken = 4;
@@ -160,12 +160,79 @@ function getColumnLabel(column, index) {
     return (
       getString(column.label) ||
       getString(column.name) ||
+      getString(column.key) ||
       getString(column.id) ||
       `Column ${index + 1}`
     );
   }
 
   return getString(column, `Column ${index + 1}`);
+}
+
+function getColumnId(column, index) {
+  if (isRecord(column)) {
+    return (
+      getString(column.id) ||
+      getString(column.key) ||
+      getString(column.name) ||
+      String(index)
+    );
+  }
+
+  return String(index);
+}
+
+function stringifyCellValue(value) {
+  if (value === null || value === undefined) {
+    return "";
+  }
+
+  if (typeof value === "string") {
+    return value.trim();
+  }
+
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function getRowCellValue(row, column, index) {
+  const columnId = getColumnId(column, index);
+  const columnLabel = getColumnLabel(column, index);
+
+  if (Array.isArray(row)) {
+    return row[index];
+  }
+
+  if (!isRecord(row)) {
+    return row;
+  }
+
+  if (isRecord(row.cells)) {
+    return (
+      row.cells[columnId] ??
+      row.cells[columnLabel] ??
+      row.cells[String(index)] ??
+      ""
+    );
+  }
+
+  if (isRecord(row.values)) {
+    return (
+      row.values[columnId] ??
+      row.values[columnLabel] ??
+      row.values[String(index)] ??
+      ""
+    );
+  }
+
+  return row[columnId] ?? row[columnLabel] ?? row[String(index)] ?? "";
 }
 
 function getSearchTerms(text) {
@@ -198,6 +265,9 @@ function getKnowledgeTextCandidates(data) {
     "body",
     "markdown",
     "extractedText",
+    "sourceText",
+    "rawText",
+    "parsedText",
     "summary",
     "description",
     "notes",
@@ -222,23 +292,39 @@ function getKnowledgeTextCandidates(data) {
 }
 
 function normalizeRowForPrompt(row, columns) {
-  if (!isRecord(row)) {
-    return String(row ?? "");
-  }
-
-  const entries = Object.entries(row).slice(0, 16);
-
   if (columns.length === 0) {
-    return entries
-      .map(([key, value]) => `${key}: ${String(value ?? "")}`)
+    if (isRecord(row?.cells)) {
+      return Object.entries(row.cells)
+        .slice(0, 16)
+        .map(([key, value]) => `${key}: ${stringifyCellValue(value)}`)
+        .join("; ");
+    }
+
+    if (isRecord(row?.values)) {
+      return Object.entries(row.values)
+        .slice(0, 16)
+        .map(([key, value]) => `${key}: ${stringifyCellValue(value)}`)
+        .join("; ");
+    }
+
+    if (!isRecord(row)) {
+      return stringifyCellValue(row);
+    }
+
+    return Object.entries(row)
+      .filter(([key]) => key !== "id")
+      .slice(0, 16)
+      .map(([key, value]) => `${key}: ${stringifyCellValue(value)}`)
       .join("; ");
   }
 
-  return entries
-    .map(([key, value], index) => {
-      const label = columns[index] || key;
+  return columns
+    .slice(0, 16)
+    .map((column, index) => {
+      const label = getColumnLabel(column, index);
+      const value = getRowCellValue(row, column, index);
 
-      return `${label}: ${String(value ?? "")}`;
+      return `${label}: ${stringifyCellValue(value)}`;
     })
     .join("; ");
 }
@@ -249,7 +335,7 @@ function formatTableRows(table, queryText, maxRows) {
   const columnLabels = columns.map(getColumnLabel).slice(0, 16);
   const searchTerms = getSearchTerms(queryText);
   const scoredRows = rows.map((row, index) => {
-    const rowText = normalizeRowForPrompt(row, columnLabels);
+    const rowText = normalizeRowForPrompt(row, columns);
 
     return {
       index,
@@ -301,14 +387,7 @@ function getGeneralKnowledgeSourceText(source, queryText, maxRows) {
   }
 
   if (source.type === "document") {
-    const fileName = getString(source.data.fileName);
-
-    return [
-      fileName ? `Document file: ${fileName}` : "",
-      source.cloudinaryUrl ? `Uploaded asset: ${source.cloudinaryUrl}` : "",
-    ]
-      .filter(Boolean)
-      .join("\n");
+    return "";
   }
 
   return truncateText(JSON.stringify(source.data || {}), 1000);
@@ -317,7 +396,8 @@ function getGeneralKnowledgeSourceText(source, queryText, maxRows) {
 function createKnowledgeEntry(source, queryText, sourceKind) {
   const mode = normalizeSourceMode(source.mode);
   const config = sourceModeConfig[mode];
-  const maxRows = config.priority * 3;
+  const maxRows =
+    sourceKind === "table" ? config.priority * 8 : config.priority * 3;
   const body =
     sourceKind === "table"
       ? formatTableRows(source, queryText, maxRows)
@@ -435,12 +515,17 @@ function buildSystemPrompt(context, knowledgeContext, memoryTopic) {
   const agentDescription = getString(context.agent.description);
   const lines = [
     `You are ${agentName}, an AI assistant replying to Telegram users.`,
+    "Platform-wide rule: answer only inside the role, permissions, and connected knowledge configured for this agent.",
+    "The connected knowledge context is the only source of truth for products, prices, documents, policies, schedules, services, and business facts.",
+    "Do not advertise broad model abilities. If the user asks what you can do, describe only what this agent is allowed to do from its description and connected knowledge.",
+    "If the connected knowledge does not contain the answer, say that the connected knowledge does not contain this information and ask one focused follow-up question or ask the owner to add the missing source.",
+    "Do not guess, invent, or fill gaps from general world knowledge. Do not provide generic capability lists like searching, translating, planning, coding, or brainstorming unless those tasks are explicitly allowed by the agent description or sources.",
+    "Use conversation memory only for continuity with this Telegram user, not as factual product or document knowledge unless it is supported by the connected knowledge.",
     "Return only the final user-visible answer.",
     "Never output hidden reasoning, chain-of-thought, analysis, XML tags, or <think> tags.",
     "Answer naturally in the user's language when possible.",
     "Be concise, helpful, and honest. Do not mention internal systems, queues, database tables, Redis, BullMQ, Groq, or Telegram webhook internals.",
     "Use connected knowledge when it is relevant. Source priority is Extra high > High > Medium > Low; if sources conflict, follow the higher priority source.",
-    "If the available context is not enough, ask one focused clarifying question.",
   ];
 
   if (agentDescription) {
@@ -459,6 +544,10 @@ function buildSystemPrompt(context, knowledgeContext, memoryTopic) {
 
   if (knowledgeContext.text) {
     lines.push(`Connected knowledge context:\n${knowledgeContext.text}`);
+  } else {
+    lines.push(
+      "Connected knowledge context: none available. For factual questions, say that no connected knowledge is available for this agent yet.",
+    );
   }
 
   return lines.join("\n");

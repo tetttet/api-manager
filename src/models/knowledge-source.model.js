@@ -47,6 +47,15 @@ function mapSource(row) {
   };
 }
 
+function mapSourceForMutation(row) {
+  const source = mapSource(row);
+
+  return {
+    ...source,
+    data: row.data || {},
+  };
+}
+
 function mapAsset(row) {
   return {
     publicId: row.cloudinary_public_id,
@@ -109,6 +118,29 @@ async function getSource(accountId, workspaceId, knowledgeBaseId, sourceId) {
   );
 
   return result.rows[0] ? mapSource(result.rows[0]) : null;
+}
+
+async function getSourceForMutation(
+  accountId,
+  workspaceId,
+  knowledgeBaseId,
+  sourceId,
+) {
+  const result = await query(
+    `
+      SELECT s.*
+      FROM knowledge_sources s
+      JOIN knowledge_bases kb ON kb.id = s.knowledge_base_id
+      WHERE kb.account_id = $1
+        AND kb.workspace_id = $2
+        AND s.knowledge_base_id = $3
+        AND s.id = $4
+      LIMIT 1
+    `,
+    [accountId, workspaceId, knowledgeBaseId, sourceId],
+  );
+
+  return result.rows[0] ? mapSourceForMutation(result.rows[0]) : null;
 }
 
 async function listAssetsByKnowledgeBaseId(accountId, workspaceId, knowledgeBaseId) {
@@ -296,6 +328,7 @@ module.exports = {
   listSourcesByKnowledgeBaseId,
   listSourcesByKnowledgeBaseIds,
   getSource,
+  getSourceForMutation,
   listAssetsByKnowledgeBaseId,
   listAssetsBySourceIds,
   createSource,
