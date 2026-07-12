@@ -32,6 +32,8 @@ const searchStopWords = new Set([
   "ваше",
   "ваши",
   "во",
+  "вещи",
+  "вещь",
   "где",
   "да",
   "дай",
@@ -50,7 +52,12 @@ const searchStopWords = new Set([
   "какую",
   "каталог",
   "ли",
+  "лучше",
+  "лучший",
   "мне",
+  "могу",
+  "можете",
+  "можешь",
   "можно",
   "мой",
   "моя",
@@ -71,8 +78,21 @@ const searchStopWords = new Set([
   "по",
   "покажи",
   "позиции",
+  "посоветовать",
+  "посоветуешь",
+  "посоветуй",
+  "подробнее",
   "продукт",
   "продукты",
+  "покупать",
+  "купить",
+  "детали",
+  "детально",
+  "детальнее",
+  "инфо",
+  "информация",
+  "характеристики",
+  "полностью",
   "с",
   "сколько",
   "стоит",
@@ -86,6 +106,7 @@ const searchStopWords = new Set([
   "у",
   "что",
   "это",
+  "еще",
   "я",
   "a",
   "about",
@@ -117,6 +138,9 @@ const searchStopWords = new Set([
   "what",
   "with",
   "you",
+  "buy",
+  "recommend",
+  "suggest",
 ]);
 const categoryHints = [
   {
@@ -338,10 +362,18 @@ function isCapabilityQuery(text) {
   );
 }
 
+function isRecommendationQuery(text) {
+  const normalizedText = normalizeQueryText(text);
+
+  return /(посовет|порекоменду|подбери|подобрать|выбрать|лучше купить|что взять|какой .*лучше|какую .*лучше|какие .*лучше|recommend|suggest|which .*buy|what should i buy)/.test(
+    normalizedText,
+  );
+}
+
 function isProductQuery(text) {
   const normalizedText = normalizeQueryText(text);
 
-  return /(товар|продукт|ассортимент|каталог|позици|наличи|цена|стоимост|артикул|бренд|остат|склад|price|product|catalog|stock|sku|brand)/.test(
+  return /(товар|продукт|ассортимент|каталог|позици|наличи|цена|стоимост|артикул|бренд|остат|склад|статус|подробнее|детал|price|product|catalog|stock|sku|brand|status|details)/.test(
     normalizedText,
   );
 }
@@ -380,15 +412,33 @@ function getKnowledgeSourceLabels(knowledgeContext) {
   ).slice(0, fallbackSourceLimit);
 }
 
-function formatList(values) {
-  return values.join(", ");
+function formatNaturalList(values, fallback = "", conjunction = "и") {
+  const cleanedValues = unique(
+    values.map((value) => getString(value)).filter(Boolean),
+  );
+
+  if (cleanedValues.length === 0) {
+    return fallback;
+  }
+
+  if (cleanedValues.length === 1) {
+    return cleanedValues[0];
+  }
+
+  if (cleanedValues.length === 2) {
+    return `${cleanedValues[0]} ${conjunction} ${cleanedValues[1]}`;
+  }
+
+  return `${cleanedValues.slice(0, -1).join(", ")} ${conjunction} ${
+    cleanedValues[cleanedValues.length - 1]
+  }`;
 }
 
 function buildSafeFallbackReply(context, knowledgeContext) {
   const inboundText = getString(context.inboundMessage.text);
   const isRussian = isRussianText(inboundText);
-  const sourceLabels = getKnowledgeSourceLabels(knowledgeContext);
   const hasKnowledge = Boolean(getString(knowledgeContext.text));
+  const rows = getSearchableRows(knowledgeContext);
   const directReply = buildDirectTelegramReply(context, knowledgeContext);
 
   if (directReply?.text) {
@@ -397,55 +447,61 @@ function buildSafeFallbackReply(context, knowledgeContext) {
 
   if (isGreetingQuery(inboundText)) {
     if (isRussian) {
-      return sourceLabels.length > 0
-        ? `Привет! Я отвечаю только по подключенным источникам этого бота: ${formatList(sourceLabels)}. Напишите вопрос по ним.`
-        : "Привет! Пока к этому боту не подключены источники знаний. После подключения источников я смогу отвечать только по ним.";
+      return hasKnowledge
+        ? "Привет! Помогу найти товар, проверить цену или подобрать вариант под задачу. Что ищете?"
+        : "Привет! Пока у меня нет базы для точных ответов, но когда она появится, я смогу помогать с товарами и вопросами.";
     }
 
-    return sourceLabels.length > 0
-      ? `Hi! I answer only from this bot's connected sources: ${formatList(sourceLabels)}. Ask me about them.`
-      : "Hi! This bot does not have connected knowledge sources yet. Once sources are connected, I will answer only from them.";
+    return hasKnowledge
+      ? "Hi! I can help find products, check prices, or pick a good option. What are you looking for?"
+      : "Hi! I do not have a knowledge base for exact answers yet, but once it is connected I can help with products and questions.";
   }
 
   if (isCapabilityQuery(inboundText)) {
     if (isRussian) {
-      return sourceLabels.length > 0
-        ? `Я могу отвечать только по подключенным источникам этого бота: ${formatList(sourceLabels)}. Если информации нет в этих источниках, я скажу, что данных нет.`
-        : "Я могу отвечать только по источникам, которые подключены к этому боту. Сейчас источники не подключены, поэтому фактических ответов по товарам или документам пока нет.";
+      return hasKnowledge
+        ? buildDirectCapabilityReply(context, knowledgeContext)
+        : "Пока у меня нет базы. Когда появятся товары или тексты, смогу быстро искать, сравнивать и отвечать по ним.";
     }
 
-    return sourceLabels.length > 0
-      ? `I can answer only from this bot's connected sources: ${formatList(sourceLabels)}. If the sources do not contain the answer, I will say so.`
-      : "I can answer only from sources connected to this bot. No sources are connected yet, so I do not have factual product or document answers.";
+    return hasKnowledge
+      ? buildDirectCapabilityReply(context, knowledgeContext)
+      : "No knowledge base is connected yet. Once products or texts are added, I can search, compare, and answer from them.";
   }
 
   if (isProductQuery(inboundText) && rows.length > 0) {
     return isRussian
-      ? `В подключенной базе нашел такие позиции:\n${rows.join("\n")}`
-      : `I found these items in the connected knowledge:\n${rows.join("\n")}`;
+      ? `Нашел несколько вариантов:\n${formatProductBullets(
+          rows.slice(0, directProductListLimit),
+          getProductFormatOptions(inboundText),
+        )}`
+      : `I found a few options:\n${formatProductBullets(
+          rows.slice(0, directProductListLimit),
+          getProductFormatOptions(inboundText),
+        )}`;
   }
 
   if (isProductQuery(inboundText)) {
     if (isRussian) {
       return hasKnowledge
-        ? "В подключенных источниках нет явного списка товаров по этому вопросу. Уточните название товара или добавьте таблицу с товарами."
-        : "Пока к этому боту не подключены данные о товарах. Добавьте таблицу или источник с товарами.";
+        ? "Пока не понял, какой товар нужен. Напишите название, бренд, артикул или категорию."
+        : "Пока у меня нет товарной базы для точного ответа.";
     }
 
     return hasKnowledge
-      ? "The connected sources do not contain a clear product list for this question. Please specify the product name or add a product table."
-      : "This bot does not have connected product data yet. Add a table or source with products.";
+      ? "I am not sure which product you mean. Send a name, brand, SKU, or category."
+      : "I do not have a product base for an exact answer yet.";
   }
 
   if (hasKnowledge) {
     return isRussian
-      ? "Я отвечаю только по подключенным источникам этого бота. Уточните, что именно нужно найти в этих данных."
-      : "I answer only from this bot's connected sources. Please specify what you want me to find in that data.";
+      ? "Уточните, пожалуйста, что нужно: найти товар, проверить цену, наличие или помочь выбрать?"
+      : "Please clarify what you need: find a product, check a price, stock, or pick an option?";
   }
 
   return isRussian
-    ? "Пока к этому боту не подключены источники знаний, поэтому я не могу дать фактический ответ."
-    : "This bot does not have connected knowledge sources yet, so I cannot provide a factual answer.";
+    ? "Пока у меня нет базы для точного ответа."
+    : "I do not have a knowledge base for an exact answer yet.";
 }
 
 function getErrorMessage(error) {
@@ -982,13 +1038,119 @@ function getRequestedItemLabel(text, sourceLabels) {
     label
       .replace(/(у тебя есть|есть ли|в наличии|найди|покажи|подбери|ищу)/gi, " ")
       .replace(/(какая цена|сколько стоит|цена|стоимость|товар|товары|продукт|каталог|ассортимент)/gi, " ")
+      .replace(/(что можешь посоветовать|что посоветуешь|посоветуй|посоветовать|порекомендуй|лучше купить|что взять|какой|какую|какие)/gi, " ")
+      .replace(/(подробнее|детали|детально|детальнее|инфо|информация|характеристики|полностью|ну)/gi, " ")
       .replace(/[?!.,;:]+/g, " ")
       .replace(/\s+/g, " ")
       .trim() || "эту позицию"
   );
 }
 
-function formatProductRow(rowInfo) {
+function isDetailedProductQuery(text) {
+  const normalizedText = normalizeQueryText(text);
+
+  return /(подробнее|детал|характерист|полност|вся инф|все данные|more info|details|full info)/.test(
+    normalizedText,
+  );
+}
+
+function isStockCountQuery(text) {
+  const normalizedText = normalizeQueryText(text);
+
+  return /(остат|сколько.*(есть|остал|на складе)|колич|qty|stock count|how many)/.test(
+    normalizedText,
+  );
+}
+
+function isStatusQuery(text) {
+  return /(статус|status)/.test(normalizeQueryText(text));
+}
+
+function isSkuQuery(text) {
+  return /(артикул|код|sku|product id|id товара)/.test(normalizeQueryText(text));
+}
+
+function isBrandQuery(text) {
+  return /(бренд|производител|brand|maker|manufacturer)/.test(
+    normalizeQueryText(text),
+  );
+}
+
+function isCategoryQuery(text) {
+  return /(категор|раздел|тип|category|section)/.test(normalizeQueryText(text));
+}
+
+function getProductFormatOptions(text, overrides = {}) {
+  const allDetails = isDetailedProductQuery(text);
+  const includePrice =
+    overrides.includePrice ?? (allDetails || isPriceQuery(text) || Boolean(overrides.defaultPrice));
+  const includeAvailability =
+    overrides.includeAvailability ?? (allDetails || isAvailabilityQuery(text));
+
+  return {
+    includePrice,
+    includeAvailability,
+    includeSku: overrides.includeSku ?? (allDetails || isSkuQuery(text)),
+    includeBrand: overrides.includeBrand ?? (allDetails || isBrandQuery(text)),
+    includeCategory: overrides.includeCategory ?? (allDetails || isCategoryQuery(text)),
+    includeStockCount:
+      overrides.includeStockCount ?? (allDetails || isStockCountQuery(text)),
+    includeStatus: overrides.includeStatus ?? (allDetails || isStatusQuery(text)),
+  };
+}
+
+function getAvailableProductCategories(rows, limit = 4) {
+  return unique(
+    rows
+      .map((row) => getFieldValue(row.fields, ["category"]))
+      .filter(Boolean),
+  ).slice(0, limit);
+}
+
+function getAvailableProductBrands(rows, limit = 4) {
+  return unique(
+    rows
+      .map((row) => getFieldValue(row.fields, ["brand"]))
+      .filter(Boolean),
+  ).slice(0, limit);
+}
+
+function getProductScopeText(rows, isRussian) {
+  if (rows.length === 0) {
+    return "";
+  }
+
+  const categories = getAvailableProductCategories(rows);
+  const brands = getAvailableProductBrands(rows);
+
+  if (isRussian) {
+    if (categories.length > 0) {
+      return `Ориентируюсь по категориям: ${formatNaturalList(categories)}.`;
+    }
+
+    if (brands.length > 0) {
+      return `Ориентируюсь по брендам: ${formatNaturalList(brands)}.`;
+    }
+
+    return "Могу искать товары, цены и наличие.";
+  }
+
+  if (categories.length > 0) {
+    return `I can work with categories like ${formatNaturalList(
+      categories,
+      "",
+      "and",
+    )}.`;
+  }
+
+  if (brands.length > 0) {
+    return `I can work with brands like ${formatNaturalList(brands, "", "and")}.`;
+  }
+
+  return "I can search products, prices, and availability.";
+}
+
+function formatProductRow(rowInfo, options = {}) {
   const name = getDisplayName(rowInfo);
   const sku = getFieldValue(rowInfo.fields, ["sku"]);
   const productId = getFieldValue(rowInfo.fields, ["id"]);
@@ -999,150 +1161,212 @@ function formatProductRow(rowInfo) {
   const status = getFieldValue(rowInfo.fields, ["status"]);
   const details = [];
 
-  if (sku && !normalizeQueryText(name).includes(normalizeQueryText(sku))) {
+  if (
+    options.includeSku &&
+    sku &&
+    !normalizeQueryText(name).includes(normalizeQueryText(sku))
+  ) {
     details.push(`арт. ${sku}`);
   } else if (
+    options.includeSku &&
     productId &&
     !normalizeQueryText(name).includes(normalizeQueryText(productId))
   ) {
     details.push(`ID ${productId}`);
   }
 
-  if (brand && !normalizeQueryText(name).includes(normalizeQueryText(brand))) {
+  if (
+    options.includeBrand &&
+    brand &&
+    !normalizeQueryText(name).includes(normalizeQueryText(brand))
+  ) {
     details.push(brand);
   }
 
-  if (category) {
+  if (options.includeCategory && category) {
     details.push(category);
   }
 
-  if (price) {
-    details.push(`цена: ${price}`);
+  if (options.includePrice && price) {
+    details.push(price);
   }
 
-  if (stock) {
+  if (options.includeStockCount && stock) {
     details.push(`остаток: ${stock}`);
+  } else if (options.includeAvailability) {
+    details.push(isLikelyAvailable(rowInfo) ? "в наличии" : "нет в наличии");
   }
 
-  if (status) {
+  if (options.includeStatus && status) {
     details.push(`статус: ${status}`);
   }
 
   return details.length > 0 ? `${name} (${details.join(", ")})` : name;
 }
 
-function formatProductBullets(rows) {
-  return rows.map((row) => `- ${formatProductRow(row)}`).join("\n");
+function formatProductBullets(rows, options = {}) {
+  return rows.map((row) => `- ${formatProductRow(row, options)}`).join("\n");
 }
 
 function buildDirectCapabilityReply(context, knowledgeContext) {
   const inboundText = getString(context.inboundMessage.text);
   const isRussian = isRussianText(inboundText);
-  const sourceLabels = getKnowledgeSourceLabels(knowledgeContext);
-  const hasProductRows = getSearchableRows(knowledgeContext).length > 0;
+  const rows = getSearchableRows(knowledgeContext);
+  const hasKnowledge = Boolean(getString(knowledgeContext.text));
+  const scopeText = getProductScopeText(rows, isRussian);
 
   if (isRussian) {
-    if (sourceLabels.length === 0) {
-      return "Пока источники не подключены. Когда владелец добавит таблицу, текст или документ, я смогу отвечать по этим данным и честно скажу, если ответа там нет.";
+    if (!hasKnowledge && rows.length === 0) {
+      return "Пока у меня нет базы. Когда появятся товары или тексты, смогу быстро искать, сравнивать и отвечать по ним.";
     }
 
-    const productAbility = hasProductRows
-      ? " По товарам могу быстро проверить наличие, цену, артикул, остаток и подобрать похожие позиции."
-      : "";
-
-    return `Я работаю по подключенным источникам: ${formatList(sourceLabels)}.${productAbility} Напишите название, бренд, артикул, категорию или вопрос по тексту.`;
+    return [
+      "Могу найти товар, подсказать цену или наличие, сравнить варианты и помочь выбрать под бюджет.",
+      scopeText,
+      "Напишите, что ищете.",
+    ]
+      .filter(Boolean)
+      .join(" ");
   }
 
-  if (sourceLabels.length === 0) {
-    return "No sources are connected yet. Once the owner adds a table, text, or document, I can answer from that data and say when it is missing.";
+  if (!hasKnowledge && rows.length === 0) {
+    return "No knowledge base is connected yet. Once products or texts are added, I can search, compare, and answer from them.";
   }
 
-  const productAbility = hasProductRows
-    ? " For products, I can check availability, price, SKU, stock, and suggest close alternatives."
-    : "";
-
-  return `I work from connected sources: ${formatList(sourceLabels)}.${productAbility} Send a name, brand, SKU, category, or a question about the text.`;
+  return [
+    "I can find products, check price or availability, compare options, and help choose by budget.",
+    scopeText,
+    "Tell me what you are looking for.",
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 function buildDirectGreetingReply(context, knowledgeContext) {
   const inboundText = getString(context.inboundMessage.text);
   const isRussian = isRussianText(inboundText);
-  const sourceLabels = getKnowledgeSourceLabels(knowledgeContext);
+  const rows = getSearchableRows(knowledgeContext);
+  const hasKnowledge = Boolean(getString(knowledgeContext.text));
+  const scopeText = getProductScopeText(rows, isRussian);
 
   if (isRussian) {
-    return sourceLabels.length > 0
-      ? `Привет! Могу помочь по подключенным источникам: ${formatList(sourceLabels)}. Спросите товар, цену, остаток или задайте вопрос по тексту.`
-      : "Привет! Пока источники не подключены, поэтому фактических ответов по базе у меня еще нет.";
+    return hasKnowledge || rows.length > 0
+      ? `Привет! Помогу найти товар, проверить цену или подобрать вариант. ${scopeText} Что ищете?`
+      : "Привет! Пока у меня нет базы для точных ответов.";
   }
 
-  return sourceLabels.length > 0
-    ? `Hi! I can help with connected sources: ${formatList(sourceLabels)}. Ask about a product, price, stock, or text source.`
-    : "Hi! No sources are connected yet, so I do not have factual database answers.";
+  return hasKnowledge || rows.length > 0
+    ? `Hi! I can find a product, check a price, or help pick an option. ${scopeText} What are you looking for?`
+    : "Hi! I do not have a knowledge base for exact answers yet.";
 }
 
-function buildProductListReply(rows, sourceLabels, isRussian) {
+function buildProductListReply(rows, isRussian, queryText) {
   const topRows = [...rows]
     .sort(sortAvailableRows)
     .slice(0, directProductListLimit);
-  const russianSourceText =
-    sourceLabels.length > 0
-      ? `источниках ${formatList(sourceLabels)}`
-      : "подключенной базе";
-  const englishSourceText =
-    sourceLabels.length > 0
-      ? `sources ${formatList(sourceLabels)}`
-      : "the connected database";
   const moreCount = Math.max(0, rows.length - topRows.length);
+  const categories = getAvailableProductCategories(rows);
+  const formatOptions = getProductFormatOptions(queryText, {
+    includeAvailability: false,
+  });
 
   if (isRussian) {
     return [
-      `В ${russianSourceText} сейчас ${rows.length} позиций. Вот несколько:`,
-      formatProductBullets(topRows),
+      `Сейчас вижу ${rows.length} позиций. Вот несколько:`,
+      formatProductBullets(topRows, formatOptions),
       moreCount > 0
-        ? `Еще ${moreCount}. Могу сузить по названию, бренду, артикулу или категории.`
-        : "Могу проверить конкретную позицию по названию, бренду или артикулу.",
+        ? `Еще ${moreCount}. Могу сузить по категории, бренду или бюджету.`
+        : categories.length > 0
+          ? `Могу сузить по категории: ${formatNaturalList(categories)}.`
+          : "Могу проверить конкретную позицию по названию, бренду или артикулу.",
     ]
       .filter(Boolean)
       .join("\n");
   }
 
   return [
-    `I found ${rows.length} items in ${englishSourceText}. Here are a few:`,
-    formatProductBullets(topRows),
+    `I see ${rows.length} items. Here are a few:`,
+    formatProductBullets(topRows, formatOptions),
     moreCount > 0
-      ? `${moreCount} more. I can narrow this by name, brand, SKU, or category.`
-      : "I can check a specific item by name, brand, or SKU.",
+      ? `${moreCount} more. I can narrow this by category, brand, or budget.`
+      : categories.length > 0
+        ? `I can narrow this by category: ${formatNaturalList(
+            categories,
+            "",
+            "and",
+          )}.`
+        : "I can check a specific item by name, brand, or SKU.",
   ]
     .filter(Boolean)
     .join("\n");
 }
 
-function buildProductMatchReply(exactRows, isRussian) {
+function buildProductMatchReply(exactRows, isRussian, queryText) {
   const visibleRows = exactRows.slice(0, directProductMatchLimit);
   const hiddenCount = Math.max(0, exactRows.length - visibleRows.length);
 
   if (isRussian) {
     if (visibleRows.length === 1) {
-      return `Да, нашел: ${formatProductRow(visibleRows[0])}.`;
+      const formatOptions = getProductFormatOptions(queryText, {
+        defaultPrice: true,
+        includeAvailability:
+          isAvailabilityQuery(queryText) && !isStockCountQuery(queryText),
+      });
+      const prefix = isDetailedProductQuery(queryText)
+        ? "Вот данные"
+        : isAvailabilityQuery(queryText) &&
+            !isStockCountQuery(queryText) &&
+            !isStatusQuery(queryText) &&
+            !isSkuQuery(queryText)
+          ? "Да, есть"
+          : "Нашел";
+
+      return `${prefix}: ${formatProductRow(visibleRows[0], formatOptions)}.`;
     }
+
+    const formatOptions = getProductFormatOptions(queryText, {
+      includeAvailability: false,
+    });
 
     return [
       `Нашел ${exactRows.length} подходящие позиции:`,
-      formatProductBullets(visibleRows),
-      hiddenCount > 0 ? `Еще ${hiddenCount}. Уточните название или артикул.` : "",
+      formatProductBullets(visibleRows, formatOptions),
+      hiddenCount > 0
+        ? `Еще ${hiddenCount}. Могу сузить по категории, цене или артикулу.`
+        : "Могу помочь выбрать из них по бюджету или категории.",
     ]
       .filter(Boolean)
       .join("\n");
   }
 
   if (visibleRows.length === 1) {
-    return `Yes, I found it: ${formatProductRow(visibleRows[0])}.`;
+    const formatOptions = getProductFormatOptions(queryText, {
+      defaultPrice: true,
+      includeAvailability:
+        isAvailabilityQuery(queryText) && !isStockCountQuery(queryText),
+    });
+    const prefix = isDetailedProductQuery(queryText)
+      ? "Here are the details"
+      : isAvailabilityQuery(queryText) &&
+          !isStockCountQuery(queryText) &&
+          !isStatusQuery(queryText) &&
+          !isSkuQuery(queryText)
+        ? "Yes, it is available"
+        : "I found it";
+
+    return `${prefix}: ${formatProductRow(visibleRows[0], formatOptions)}.`;
   }
+
+  const formatOptions = getProductFormatOptions(queryText, {
+    includeAvailability: false,
+  });
 
   return [
     `I found ${exactRows.length} matching items:`,
-    formatProductBullets(visibleRows),
-    hiddenCount > 0 ? `${hiddenCount} more. Please narrow by name or SKU.` : "",
+    formatProductBullets(visibleRows, formatOptions),
+    hiddenCount > 0
+      ? `${hiddenCount} more. I can narrow this by category, price, or SKU.`
+      : "I can help choose between them by budget or category.",
   ]
     .filter(Boolean)
     .join("\n");
@@ -1153,37 +1377,142 @@ function buildProductNotFoundReply({
   alternatives,
   categoryHint,
   isRussian,
+  queryText,
 }) {
   const categoryAlternatives =
     categoryHint &&
     alternatives.some((row) => rowMatchesCategory(row, categoryHint));
   const alternativeIntro = categoryAlternatives
     ? "Из похожего есть:"
-    : "Из доступного каталога могу предложить:";
+    : "Могу предложить похожее:";
+  const formatOptions = getProductFormatOptions(queryText, {
+    includeAvailability: false,
+  });
+  const notFoundText =
+    requestedItemLabel === "эту позицию"
+      ? "Такую позицию не нашел."
+      : `${requestedItemLabel} не нашел.`;
 
   if (isRussian) {
     return [
-      `${requestedItemLabel} в подключенной базе не нашел.`,
+      notFoundText,
       alternatives.length > 0 ? alternativeIntro : "",
-      alternatives.length > 0 ? formatProductBullets(alternatives) : "",
+      alternatives.length > 0 ? formatProductBullets(alternatives, formatOptions) : "",
       alternatives.length > 0
         ? "Могу поискать точнее по артикулу, бренду или категории."
-        : "Уточните название, бренд или артикул, либо добавьте эту позицию в источник.",
+        : "Уточните название, бренд или артикул.",
     ]
       .filter(Boolean)
       .join("\n");
   }
 
   return [
-    `I did not find ${requestedItemLabel} in the connected database.`,
+    `I did not find ${requestedItemLabel}.`,
     alternatives.length > 0 ? "Available alternatives:" : "",
-    alternatives.length > 0 ? formatProductBullets(alternatives) : "",
+    alternatives.length > 0 ? formatProductBullets(alternatives, formatOptions) : "",
     alternatives.length > 0
       ? "I can search more precisely by SKU, brand, or category."
-      : "Please clarify the name, brand, or SKU, or add this item to the source.",
+      : "Please clarify the name, brand, or SKU.",
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+function buildDirectRecommendationReply(context, knowledgeContext) {
+  const inboundText = getString(context.inboundMessage.text);
+  const isRussian = isRussianText(inboundText);
+  const sourceLabels = getKnowledgeSourceLabels(knowledgeContext);
+  const rows = getSearchableRows(knowledgeContext);
+
+  if (rows.length === 0) {
+    return null;
+  }
+
+  const searchTerms = getSearchTerms(inboundText, sourceLabels);
+  const rankedRows = rankProductRows(rows, searchTerms);
+  const matchedRows =
+    searchTerms.length > 0
+      ? rankedRows
+          .filter((row) => row.score > 0)
+          .sort((left, right) => {
+            const leftAvailable = isLikelyAvailable(left) ? 1 : 0;
+            const rightAvailable = isLikelyAvailable(right) ? 1 : 0;
+
+            if (rightAvailable !== leftAvailable) {
+              return rightAvailable - leftAvailable;
+            }
+
+            if (right.score !== left.score) {
+              return right.score - left.score;
+            }
+
+            if (right.priority !== left.priority) {
+              return right.priority - left.priority;
+            }
+
+            return left.index - right.index;
+          })
+          .slice(0, 3)
+      : [];
+  const categories = getAvailableProductCategories(rows);
+  const formatOptions = getProductFormatOptions(inboundText, {
+    defaultPrice: true,
+    includeAvailability: true,
+  });
+
+  if (matchedRows.length === 0) {
+    const scopeText =
+      categories.length > 0
+        ? `Сейчас могу ориентироваться по категориям: ${formatNaturalList(
+            categories,
+          )}.`
+        : "Могу подобрать по категории, бренду или бюджету.";
+
+    return {
+      kind: "recommendation_clarify",
+      text: isRussian
+        ? `Могу подобрать. Что важнее: категория, бюджет или бренд? ${scopeText}`
+        : "I can help choose. What matters most: category, budget, or brand?",
+      metadata: {
+        searchTerms,
+      },
+    };
+  }
+
+  if (matchedRows.length === 1) {
+    const itemLabel = getRequestedItemLabel(inboundText, sourceLabels);
+    const productText = formatProductRow(matchedRows[0], formatOptions);
+
+    return {
+      kind: "recommendation_single",
+      text: isRussian
+        ? `По запросу "${itemLabel}" вижу ${productText}. Если важны бюджет, бренд или конкретные функции, скажите - подберу точнее.`
+        : `For this request, I see ${productText}. If budget, brand, or specific features matter, tell me and I will narrow it down.`,
+      metadata: {
+        searchTerms,
+        matchedRows: 1,
+      },
+    };
+  }
+
+  return {
+    kind: "recommendation_options",
+    text: isRussian
+      ? [
+          "Я бы начал с этих вариантов:",
+          formatProductBullets(matchedRows, formatOptions),
+          "Что важнее: бюджет, бренд или наличие?",
+        ].join("\n")
+      : [
+          "I would start with these options:",
+          formatProductBullets(matchedRows, formatOptions),
+          "What matters most: budget, brand, or availability?",
+        ].join("\n"),
+    metadata: {
+      searchTerms,
+      matchedRows: matchedRows.length,
+    },
+  };
 }
 
 function buildDirectProductReply(context, knowledgeContext) {
@@ -1191,17 +1520,14 @@ function buildDirectProductReply(context, knowledgeContext) {
   const isRussian = isRussianText(inboundText);
   const sourceLabels = getKnowledgeSourceLabels(knowledgeContext);
   const rows = getSearchableRows(knowledgeContext);
-  const productSourceLabels = unique(rows.map((row) => row.tableName)).slice(
-    0,
-    fallbackSourceLimit,
-  );
   const searchTerms = getSearchTerms(inboundText, sourceLabels);
   const categoryHint = inferQueryCategory(inboundText, searchTerms);
   const hasProductIntent =
     isProductQuery(inboundText) ||
     isProductListQuery(inboundText) ||
     isPriceQuery(inboundText) ||
-    isAvailabilityQuery(inboundText);
+    isAvailabilityQuery(inboundText) ||
+    isRecommendationQuery(inboundText);
 
   if (rows.length === 0) {
     if (!hasProductIntent || getString(knowledgeContext.text)) {
@@ -1211,8 +1537,8 @@ function buildDirectProductReply(context, knowledgeContext) {
     return {
       kind: "product_no_table",
       text: isRussian
-        ? "Пока к этому боту не подключена таблица товаров. Добавьте товарную базу или источник с позициями."
-        : "No product table is connected yet. Add a product database or source with items.",
+        ? "Пока не вижу товарной базы для точного ответа."
+        : "I do not see a product base for an exact answer yet.",
       metadata: {
         searchTerms,
       },
@@ -1224,10 +1550,14 @@ function buildDirectProductReply(context, knowledgeContext) {
     isExactProductMatch(row, searchTerms),
   );
 
+  if (isRecommendationQuery(inboundText)) {
+    return buildDirectRecommendationReply(context, knowledgeContext);
+  }
+
   if (searchTerms.length > 0 && exactRows.length > 0) {
     return {
       kind: "product_match",
-      text: buildProductMatchReply(exactRows, isRussian),
+      text: buildProductMatchReply(exactRows, isRussian, inboundText),
       metadata: {
         searchTerms,
         matchedRows: exactRows.length,
@@ -1238,7 +1568,7 @@ function buildDirectProductReply(context, knowledgeContext) {
   if (isProductListQuery(inboundText) && searchTerms.length === 0) {
     return {
       kind: "product_list",
-      text: buildProductListReply(rows, productSourceLabels, isRussian),
+      text: buildProductListReply(rows, isRussian, inboundText),
       metadata: {
         listedRows: Math.min(rows.length, directProductListLimit),
       },
@@ -1272,6 +1602,7 @@ function buildDirectProductReply(context, knowledgeContext) {
       alternatives,
       categoryHint,
       isRussian,
+      queryText: inboundText,
     }),
     metadata: {
       searchTerms,
@@ -1294,6 +1625,17 @@ function buildDirectTelegramReply(context, knowledgeContext) {
       text: buildDirectGreetingReply(context, knowledgeContext),
       metadata: {},
     };
+  }
+
+  if (isRecommendationQuery(inboundText)) {
+    const recommendationReply = buildDirectRecommendationReply(
+      context,
+      knowledgeContext,
+    );
+
+    if (recommendationReply) {
+      return recommendationReply;
+    }
   }
 
   if (isCapabilityQuery(inboundText)) {
@@ -1580,19 +1922,22 @@ function buildSystemPrompt(context, knowledgeContext, memoryTopic) {
   const agentName = getString(context.agent.name, "AI assistant");
   const agentDescription = getString(context.agent.description);
   const lines = [
-    `You are ${agentName}, an AI assistant replying to Telegram users.`,
+    `You are ${agentName}, a natural online manager replying to Telegram users.`,
     "Platform-wide rule: answer only inside the role, permissions, and connected knowledge configured for this agent.",
     "The connected knowledge context is the only source of truth for products, prices, documents, policies, schedules, services, and business facts.",
     "Do not advertise broad model abilities. If the user asks what you can do, describe only what this agent is allowed to do from its description and connected knowledge.",
-    "If the connected knowledge does not contain the answer, say that the connected knowledge does not contain this information and ask one focused follow-up question or ask the owner to add the missing source.",
+    "If the connected knowledge does not contain the answer, say that you do not see that information and ask one focused follow-up question.",
     "Do not guess, invent, or fill gaps from general world knowledge. Do not provide generic capability lists like searching, translating, planning, coding, or brainstorming unless those tasks are explicitly allowed by the agent description or sources.",
     "Use conversation memory only for continuity with this Telegram user, not as factual product or document knowledge unless it is supported by the connected knowledge.",
     "Return only the final user-visible answer.",
     "Never output hidden reasoning, chain-of-thought, analysis, XML tags, or <think> tags.",
     "Answer naturally in the user's language when possible.",
-    "Be concise, helpful, and honest. Do not repeat the source-boundary disclaimer in every answer; mention it when the user asks about capabilities or when information is missing.",
+    "Be concise, warm, and practical like a human store manager. Keep most replies to 1-3 short sentences unless the user asks for a list.",
+    "Do not say phrases like 'connected sources', 'connected knowledge', 'database table', or internal source names to the user unless they explicitly ask about data sources.",
     "For product questions, search the connected rows by name, brand, SKU, category, price, and stock. If there is no exact match, say so clearly and suggest close alternatives only when the connected context supports them.",
-    "Do not dump every field from a product row. Prefer a compact answer with name, SKU/article, price, stock, and status when present.",
+    "For product matches, do not dump every field. By default mention only the product name and price when useful. Give SKU/article, exact stock count, status, category, or every field only when the user asks for that detail.",
+    "For availability questions, say whether it is available without giving the exact stock count unless the user asks how many are left.",
+    "For recommendations, use the available product rows to give a practical starting point. If the user's criteria are unclear, ask one focused question about budget, category, brand, use case, or must-have feature; if you already see a likely option, mention it briefly before asking.",
     "Do not mention internal systems, queues, database tables, Redis, BullMQ, Groq, or Telegram webhook internals.",
     "Use connected knowledge when it is relevant. Source priority is Extra high > High > Medium > Low; if sources conflict, follow the higher priority source.",
   ];
