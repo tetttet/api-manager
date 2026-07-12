@@ -14,6 +14,8 @@ const maxMemoryTitleLength = 90;
 const maxMemorySummaryTokens = 420;
 const maxImportantValueLength = 180;
 const maxImportantArrayItems = 10;
+const fallbackRowLimit = 8;
+const fallbackSourceLimit = 6;
 const sourceModeConfig = {
   "extra high": {
     label: "Extra high",
@@ -100,16 +102,157 @@ function stripReasoning(text) {
   return sanitizedText.replace(/<\/think>/gi, "").trim();
 }
 
-function fitTelegramMessageText(text) {
-  const publicText =
-    stripReasoning(text) ||
-    "I could not prepare a clean answer. Please rephrase your question.";
+function fitTelegramMessageText(
+  text,
+  fallbackText = "I could not prepare a clean answer. Please rephrase your question.",
+) {
+  const publicText = stripReasoning(text) || fallbackText;
 
   if (publicText.length <= telegramMaxMessageLength) {
     return publicText;
   }
 
   return truncateText(publicText, safeTelegramMessageLength);
+}
+
+function isRussianText(text) {
+  return /[а-яё]/i.test(getString(text));
+}
+
+function normalizeQueryText(text) {
+  return getString(text).toLowerCase().replace(/ё/g, "е");
+}
+
+function isGreetingQuery(text) {
+  const normalizedText = normalizeQueryText(text);
+  const greetings = [
+    "привет",
+    "здравствуйте",
+    "здравствуй",
+    "добрый день",
+    "доброе утро",
+    "добрый вечер",
+    "салам",
+    "hello",
+    "hi",
+    "hey",
+  ];
+
+  return greetings.some(
+    (greeting) =>
+      normalizedText === greeting ||
+      normalizedText.startsWith(`${greeting} `) ||
+      normalizedText.startsWith(`${greeting}!`) ||
+      normalizedText.startsWith(`${greeting},`) ||
+      normalizedText.startsWith(`${greeting}.`),
+  );
+}
+
+function isCapabilityQuery(text) {
+  const normalizedText = normalizeQueryText(text);
+
+  return (
+    /(что|че|чем)\s+(ты\s+)?(умеешь|можешь)/.test(normalizedText) ||
+    /(what can you do|what do you do|your capabilities)/.test(normalizedText)
+  );
+}
+
+function isProductQuery(text) {
+  const normalizedText = normalizeQueryText(text);
+
+  return /(товар|продукт|ассортимент|каталог|позици|наличи|цена|стоимост|price|product|catalog|stock)/.test(
+    normalizedText,
+  );
+}
+
+function getKnowledgeSourceLabels(knowledgeContext) {
+  if (!Array.isArray(knowledgeContext?.entries)) {
+    return [];
+  }
+
+  return unique(
+    knowledgeContext.entries
+      .map((entry) => getString(entry.name) || getString(entry.type))
+      .filter(Boolean),
+  ).slice(0, fallbackSourceLimit);
+}
+
+function extractKnowledgeRows(knowledgeText) {
+  return getString(knowledgeText)
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("- ") && line.length > 2)
+    .slice(0, fallbackRowLimit);
+}
+
+function formatList(values) {
+  return values.join(", ");
+}
+
+function buildSafeFallbackReply(context, knowledgeContext) {
+  const inboundText = getString(context.inboundMessage.text);
+  const isRussian = isRussianText(inboundText);
+  const sourceLabels = getKnowledgeSourceLabels(knowledgeContext);
+  const rows = extractKnowledgeRows(knowledgeContext.text);
+  const hasKnowledge = Boolean(getString(knowledgeContext.text));
+
+  if (isGreetingQuery(inboundText)) {
+    if (isRussian) {
+      return sourceLabels.length > 0
+        ? `Привет! Я отвечаю только по подключенным источникам этого бота: ${formatList(sourceLabels)}. Напишите вопрос по ним.`
+        : "Привет! Пока к этому боту не подключены источники знаний. После подключения источников я смогу отвечать только по ним.";
+    }
+
+    return sourceLabels.length > 0
+      ? `Hi! I answer only from this bot's connected sources: ${formatList(sourceLabels)}. Ask me about them.`
+      : "Hi! This bot does not have connected knowledge sources yet. Once sources are connected, I will answer only from them.";
+  }
+
+  if (isCapabilityQuery(inboundText)) {
+    if (isRussian) {
+      return sourceLabels.length > 0
+        ? `Я могу отвечать только по подключенным источникам этого бота: ${formatList(sourceLabels)}. Если информации нет в этих источниках, я скажу, что данных нет.`
+        : "Я могу отвечать только по источникам, которые подключены к этому боту. Сейчас источники не подключены, поэтому фактических ответов по товарам или документам пока нет.";
+    }
+
+    return sourceLabels.length > 0
+      ? `I can answer only from this bot's connected sources: ${formatList(sourceLabels)}. If the sources do not contain the answer, I will say so.`
+      : "I can answer only from sources connected to this bot. No sources are connected yet, so I do not have factual product or document answers.";
+  }
+
+  if (isProductQuery(inboundText) && rows.length > 0) {
+    return isRussian
+      ? `В подключенной базе нашел такие позиции:\n${rows.join("\n")}`
+      : `I found these items in the connected knowledge:\n${rows.join("\n")}`;
+  }
+
+  if (isProductQuery(inboundText)) {
+    if (isRussian) {
+      return hasKnowledge
+        ? "В подключенных источниках нет явного списка товаров по этому вопросу. Уточните название товара или добавьте таблицу с товарами."
+        : "Пока к этому боту не подключены данные о товарах. Добавьте таблицу или источник с товарами.";
+    }
+
+    return hasKnowledge
+      ? "The connected sources do not contain a clear product list for this question. Please specify the product name or add a product table."
+      : "This bot does not have connected product data yet. Add a table or source with products.";
+  }
+
+  if (rows.length > 0) {
+    return isRussian
+      ? `По подключенным источникам нашел:\n${rows.join("\n")}`
+      : `I found this in the connected knowledge:\n${rows.join("\n")}`;
+  }
+
+  if (hasKnowledge) {
+    return isRussian
+      ? "Я отвечаю только по подключенным источникам этого бота. Уточните, что именно нужно найти в этих данных."
+      : "I answer only from this bot's connected sources. Please specify what you want me to find in that data.";
+  }
+
+  return isRussian
+    ? "Пока к этому боту не подключены источники знаний, поэтому я не могу дать фактический ответ."
+    : "This bot does not have connected knowledge sources yet, so I cannot provide a factual answer.";
 }
 
 function getErrorMessage(error) {
@@ -1014,7 +1157,11 @@ async function processTelegramAiReplyJob(jobData, jobMeta = {}) {
     });
     const rawReplyText = getString(groqReply.text);
     const sanitizedReplyText = stripReasoning(rawReplyText);
-    const replyText = fitTelegramMessageText(groqReply.text);
+    const usedCleanFallback = !sanitizedReplyText;
+    const replyText = fitTelegramMessageText(
+      rawReplyText,
+      buildSafeFallbackReply(context, knowledgeContext),
+    );
     const sentMessage = await sendTelegramMessage(botToken, {
       chatId: context.conversation.externalConversationId,
       text: replyText,
@@ -1033,6 +1180,7 @@ async function processTelegramAiReplyJob(jobData, jobMeta = {}) {
           completionTokensEstimate: estimateTokensFromText(replyText),
           knowledgeSourceCount: knowledgeContext.sourceCount,
           memoryTopicId: activeMemoryTopic?.id || null,
+          usedCleanFallback,
         },
       });
 
@@ -1050,7 +1198,10 @@ async function processTelegramAiReplyJob(jobData, jobMeta = {}) {
         prompt.promptTokensEstimate + estimateTokensFromText(replyText),
       metadata: {
         sanitizedReasoning: sanitizedReplyText !== rawReplyText,
-        truncatedForTelegram: replyText.length < sanitizedReplyText.length,
+        usedCleanFallback,
+        truncatedForTelegram: sanitizedReplyText
+          ? replyText.length < sanitizedReplyText.length
+          : false,
       },
     });
 
