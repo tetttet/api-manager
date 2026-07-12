@@ -8,9 +8,34 @@ const uuidPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{12}$/i;
 const telegramMaxMessageLength = 4096;
 const safeTelegramMessageLength = 3900;
-const maxKnowledgeContextLength = 6500;
-const maxSourceSnippetLength = 1200;
-const maxHistoryMessageLength = 2500;
+const estimatedCharsPerToken = 4;
+const maxHistoryMessageTokens = 280;
+const maxMemoryTitleLength = 90;
+const maxMemorySummaryTokens = 420;
+const maxImportantValueLength = 180;
+const maxImportantArrayItems = 10;
+const sourceModeConfig = {
+  "extra high": {
+    label: "Extra high",
+    priority: 4,
+    maxSnippetTokens: 650,
+  },
+  high: {
+    label: "High",
+    priority: 3,
+    maxSnippetTokens: 430,
+  },
+  medium: {
+    label: "Medium",
+    priority: 2,
+    maxSnippetTokens: 280,
+  },
+  low: {
+    label: "Low",
+    priority: 1,
+    maxSnippetTokens: 160,
+  },
+};
 
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -18,6 +43,22 @@ function isRecord(value) {
 
 function getString(value, fallback = "") {
   return typeof value === "string" ? value.trim() : fallback;
+}
+
+function getTokenBudgetChars(tokenBudget) {
+  return Math.max(0, tokenBudget * estimatedCharsPerToken);
+}
+
+function estimateTokensFromText(value) {
+  return Math.ceil(getString(value).length / estimatedCharsPerToken);
+}
+
+function estimateTokensFromMessages(messages) {
+  return messages.reduce(
+    (total, message) =>
+      total + estimateTokensFromText(message.content) + estimateTokensFromText(message.role),
+    0,
+  );
 }
 
 function truncateText(value, maxLength) {
@@ -30,8 +71,55 @@ function truncateText(value, maxLength) {
   return `${text.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`;
 }
 
+function truncateByTokens(value, maxTokens) {
+  return truncateText(value, getTokenBudgetChars(maxTokens));
+}
+
 function unique(values) {
   return [...new Set(values)];
+}
+
+function stripReasoning(text) {
+  let sanitizedText = getString(text);
+  let previousText = "";
+
+  while (sanitizedText !== previousText) {
+    previousText = sanitizedText;
+    sanitizedText = sanitizedText.replace(
+      /<think\b[^>]*>[\s\S]*?<\/think>/gi,
+      "",
+    );
+  }
+
+  const danglingThinkIndex = sanitizedText.search(/<think\b[^>]*>/i);
+
+  if (danglingThinkIndex !== -1) {
+    sanitizedText = sanitizedText.slice(0, danglingThinkIndex);
+  }
+
+  return sanitizedText.replace(/<\/think>/gi, "").trim();
+}
+
+function fitTelegramMessageText(text) {
+  const publicText =
+    stripReasoning(text) ||
+    "I could not prepare a clean answer. Please rephrase your question.";
+
+  if (publicText.length <= telegramMaxMessageLength) {
+    return publicText;
+  }
+
+  return truncateText(publicText, safeTelegramMessageLength);
+}
+
+function getErrorMessage(error) {
+  return error instanceof Error ? error.message : "Unknown error";
+}
+
+function normalizeSourceMode(mode) {
+  const normalizedMode = getString(mode).toLowerCase();
+
+  return sourceModeConfig[normalizedMode] ? normalizedMode : "medium";
 }
 
 function splitConnectedSourceIds(connectionState) {
@@ -80,117 +168,304 @@ function getColumnLabel(column, index) {
   return getString(column, `Column ${index + 1}`);
 }
 
-function formatTableSample(table) {
-  const columns = Array.isArray(table.columns) ? table.columns : [];
-  const rows = Array.isArray(table.rows) ? table.rows : [];
-  const columnLabels = columns.map(getColumnLabel).slice(0, 12);
-  const sampleRows = rows.slice(0, 6).map((row) => {
-    if (isRecord(row)) {
-      return Object.fromEntries(
-        Object.entries(row)
-          .slice(0, 12)
-          .map(([key, value]) => [key, String(value ?? "")]),
-      );
-    }
+function getSearchTerms(text) {
+  return unique(getString(text).toLowerCase().match(/[\p{L}\p{N}]+/gu) || [])
+    .filter((term) => term.length > 2)
+    .slice(0, 24);
+}
 
-    return row;
-  });
+function getRelevanceScore(text, searchTerms) {
+  if (searchTerms.length === 0) {
+    return 0;
+  }
 
-  return truncateText(
-    [
-      columnLabels.length > 0 ? `Columns: ${columnLabels.join(", ")}` : "",
-      sampleRows.length > 0
-        ? `Sample rows: ${JSON.stringify(sampleRows)}`
-        : "No sample rows.",
-    ]
-      .filter(Boolean)
-      .join("\n"),
-    maxSourceSnippetLength,
+  const searchableText = getString(text).toLowerCase();
+
+  return searchTerms.reduce(
+    (score, term) => score + (searchableText.includes(term) ? 1 : 0),
+    0,
   );
 }
 
-function formatGeneralKnowledgeSource(source) {
-  const title = `${source.name} (${source.knowledgeBaseName})`;
+function getKnowledgeTextCandidates(data) {
+  if (!isRecord(data)) {
+    return [];
+  }
 
-  if (source.type === "text") {
-    return `Text source "${title}": ${truncateText(
-      source.data.content,
-      maxSourceSnippetLength,
-    )}`;
+  const directKeys = [
+    "content",
+    "text",
+    "body",
+    "markdown",
+    "extractedText",
+    "summary",
+    "description",
+    "notes",
+    "instructions",
+  ];
+  const nestedKeys = ["page", "document", "metadata", "source"];
+  const candidates = [];
+
+  directKeys.forEach((key) => {
+    const value = data[key];
+
+    if (typeof value === "string" && value.trim()) {
+      candidates.push(value.trim());
+    }
+  });
+
+  nestedKeys.forEach((key) => {
+    candidates.push(...getKnowledgeTextCandidates(data[key]));
+  });
+
+  return unique(candidates);
+}
+
+function normalizeRowForPrompt(row, columns) {
+  if (!isRecord(row)) {
+    return String(row ?? "");
+  }
+
+  const entries = Object.entries(row).slice(0, 16);
+
+  if (columns.length === 0) {
+    return entries
+      .map(([key, value]) => `${key}: ${String(value ?? "")}`)
+      .join("; ");
+  }
+
+  return entries
+    .map(([key, value], index) => {
+      const label = columns[index] || key;
+
+      return `${label}: ${String(value ?? "")}`;
+    })
+    .join("; ");
+}
+
+function formatTableRows(table, queryText, maxRows) {
+  const columns = Array.isArray(table.columns) ? table.columns : [];
+  const rows = Array.isArray(table.rows) ? table.rows : [];
+  const columnLabels = columns.map(getColumnLabel).slice(0, 16);
+  const searchTerms = getSearchTerms(queryText);
+  const scoredRows = rows.map((row, index) => {
+    const rowText = normalizeRowForPrompt(row, columnLabels);
+
+    return {
+      index,
+      rowText,
+      relevance: getRelevanceScore(rowText, searchTerms),
+    };
+  });
+  const selectedRows = scoredRows
+    .sort((left, right) => {
+      if (right.relevance !== left.relevance) {
+        return right.relevance - left.relevance;
+      }
+
+      return left.index - right.index;
+    })
+    .slice(0, maxRows)
+    .sort((left, right) => left.index - right.index);
+
+  return [
+    columnLabels.length > 0 ? `Columns: ${columnLabels.join(", ")}` : "",
+    selectedRows.length > 0
+      ? `Relevant rows:\n${selectedRows
+          .map((row) => `- ${row.rowText}`)
+          .join("\n")}`
+      : "No rows available.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function getGeneralKnowledgeSourceText(source, queryText, maxRows) {
+  if (source.type === "table" && isRecord(source.data.table)) {
+    return formatTableRows(source.data.table, queryText, maxRows);
+  }
+
+  const textCandidates = getKnowledgeTextCandidates(source.data);
+
+  if (textCandidates.length > 0) {
+    return textCandidates.join("\n\n");
   }
 
   if (source.type === "website") {
     const url = getString(source.data.url);
     const domain = getString(source.data.domain);
 
-    return `Website source "${title}": ${domain || url || "Website source"}`;
+    return [domain ? `Domain: ${domain}` : "", url ? `URL: ${url}` : ""]
+      .filter(Boolean)
+      .join("\n");
   }
 
   if (source.type === "document") {
     const fileName = getString(source.data.fileName);
 
-    return `Document source "${title}": ${
-      fileName || source.cloudinaryUrl || "Uploaded document"
-    }`;
+    return [
+      fileName ? `Document file: ${fileName}` : "",
+      source.cloudinaryUrl ? `Uploaded asset: ${source.cloudinaryUrl}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
   }
 
-  if (source.type === "table" && isRecord(source.data.table)) {
-    return `Table source "${title}": ${formatTableSample(source.data.table)}`;
-  }
-
-  return `Knowledge source "${title}": ${truncateText(
-    JSON.stringify(source.data),
-    maxSourceSnippetLength,
-  )}`;
+  return truncateText(JSON.stringify(source.data || {}), 1000);
 }
 
-function formatKnowledgeTable(table) {
-  return `Table "${table.name}" (${table.sheetName}): ${formatTableSample(table)}`;
+function createKnowledgeEntry(source, queryText, sourceKind) {
+  const mode = normalizeSourceMode(source.mode);
+  const config = sourceModeConfig[mode];
+  const maxRows = config.priority * 3;
+  const body =
+    sourceKind === "table"
+      ? formatTableRows(source, queryText, maxRows)
+      : getGeneralKnowledgeSourceText(source, queryText, maxRows);
+  const title =
+    sourceKind === "table"
+      ? `${source.name} (${source.sheetName})`
+      : `${source.name} (${source.knowledgeBaseName})`;
+  const searchText = `${title}\n${body}`;
+  const searchTerms = getSearchTerms(queryText);
+
+  return {
+    id: `${sourceKind}:${source.id}`,
+    name: source.name,
+    title,
+    type: source.type || "table",
+    mode,
+    modeLabel: config.label,
+    priority: config.priority,
+    relevance: getRelevanceScore(searchText, searchTerms),
+    body,
+    maxSnippetTokens: config.maxSnippetTokens,
+  };
 }
 
-function buildKnowledgeContext(generalSources, tables) {
+function buildKnowledgeContext(generalSources, tables, queryText) {
+  const maxContextChars = getTokenBudgetChars(env.ai.maxKnowledgeContextTokens);
   const entries = [
-    ...generalSources.map(formatGeneralKnowledgeSource),
-    ...tables.map(formatKnowledgeTable),
-  ].filter((entry) => entry.trim());
+    ...generalSources.map((source) =>
+      createKnowledgeEntry(source, queryText, "general"),
+    ),
+    ...tables.map((table) => createKnowledgeEntry(table, queryText, "table")),
+  ]
+    .filter((entry) => getString(entry.body))
+    .sort((left, right) => {
+      if (right.priority !== left.priority) {
+        return right.priority - left.priority;
+      }
 
-  if (entries.length === 0) {
+      if (right.relevance !== left.relevance) {
+        return right.relevance - left.relevance;
+      }
+
+      return left.title.localeCompare(right.title);
+    });
+  const sections = [];
+  const includedEntries = [];
+  let usedChars = 0;
+
+  for (const entry of entries) {
+    const remainingChars = maxContextChars - usedChars;
+
+    if (remainingChars < 220) {
+      break;
+    }
+
+    const snippet = truncateByTokens(
+      entry.body,
+      Math.min(entry.maxSnippetTokens, Math.floor(remainingChars / estimatedCharsPerToken)),
+    );
+    const section = `[${entry.modeLabel}] ${entry.title}\nType: ${entry.type}\n${snippet}`;
+
+    if (section.length > remainingChars) {
+      continue;
+    }
+
+    sections.push(section);
+    includedEntries.push(entry);
+    usedChars += section.length + 2;
+  }
+
+  return {
+    text: sections.join("\n\n"),
+    entries: includedEntries.map((entry) => ({
+      id: entry.id,
+      name: entry.name,
+      type: entry.type,
+      mode: entry.mode,
+      relevance: entry.relevance,
+    })),
+    sourceCount: sections.length,
+    estimatedTokens: estimateTokensFromText(sections.join("\n\n")),
+  };
+}
+
+function formatImportantData(importantData) {
+  if (!isRecord(importantData)) {
     return "";
   }
 
-  return truncateText(entries.join("\n\n"), maxKnowledgeContextLength);
+  return truncateByTokens(JSON.stringify(importantData), env.ai.maxMemoryContextTokens);
 }
 
-function buildSystemPrompt(context, knowledgeContext) {
+function buildMemoryContext(memoryTopic) {
+  if (!memoryTopic) {
+    return "";
+  }
+
+  const lines = [
+    `Current topic: ${memoryTopic.title}`,
+    memoryTopic.summary ? `Topic summary: ${memoryTopic.summary}` : "",
+    formatImportantData(memoryTopic.importantData)
+      ? `Important data: ${formatImportantData(memoryTopic.importantData)}`
+      : "",
+    Array.isArray(memoryTopic.tags) && memoryTopic.tags.length > 0
+      ? `Tags: ${memoryTopic.tags.join(", ")}`
+      : "",
+  ];
+
+  return truncateByTokens(lines.filter(Boolean).join("\n"), env.ai.maxMemoryContextTokens);
+}
+
+function buildSystemPrompt(context, knowledgeContext, memoryTopic) {
   const agentName = getString(context.agent.name, "AI assistant");
   const agentDescription = getString(context.agent.description);
   const lines = [
     `You are ${agentName}, an AI assistant replying to Telegram users.`,
+    "Return only the final user-visible answer.",
+    "Never output hidden reasoning, chain-of-thought, analysis, XML tags, or <think> tags.",
+    "Answer naturally in the user's language when possible.",
+    "Be concise, helpful, and honest. Do not mention internal systems, queues, database tables, Redis, BullMQ, Groq, or Telegram webhook internals.",
+    "Use connected knowledge when it is relevant. Source priority is Extra high > High > Medium > Low; if sources conflict, follow the higher priority source.",
+    "If the available context is not enough, ask one focused clarifying question.",
   ];
 
   if (agentDescription) {
     lines.push(`Agent description: ${agentDescription}`);
   }
 
-  lines.push(
-    "Answer naturally in the user's language when possible.",
-    "Be concise, helpful, and honest. Do not mention internal systems, queues, database tables, Redis, BullMQ, Groq, or Telegram webhook internals.",
-    "If the available context is not enough, ask one focused clarifying question.",
-  );
-
   if (context.conversation.title) {
     lines.push(`Telegram chat: ${context.conversation.title}`);
   }
 
-  if (knowledgeContext) {
-    lines.push(`Connected knowledge context:\n${knowledgeContext}`);
+  const memoryContext = buildMemoryContext(memoryTopic);
+
+  if (memoryContext) {
+    lines.push(`Conversation memory:\n${memoryContext}`);
+  }
+
+  if (knowledgeContext.text) {
+    lines.push(`Connected knowledge context:\n${knowledgeContext.text}`);
   }
 
   return lines.join("\n");
 }
 
 function getHistoryContent(message) {
-  const text = truncateText(message.text, maxHistoryMessageLength);
+  const text = truncateByTokens(message.text, maxHistoryMessageTokens);
 
   if (text) {
     return text;
@@ -199,34 +474,35 @@ function getHistoryContent(message) {
   return `[Telegram ${message.messageType || "unknown"} message without text]`;
 }
 
-function buildGroqMessages(context, history, knowledgeContext) {
-  const messages = [
-    {
-      role: "system",
-      content: buildSystemPrompt(context, knowledgeContext),
-    },
-  ];
+function buildGroqMessages(context, history, knowledgeContext, memoryTopic) {
+  const systemMessage = {
+    role: "system",
+    content: buildSystemPrompt(context, knowledgeContext, memoryTopic),
+  };
+  const maxPromptChars = getTokenBudgetChars(env.ai.maxPromptTokens);
+  const selectedHistory = [];
+  let usedChars = systemMessage.content.length + 32;
 
-  history.forEach((message) => {
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const message = history[index];
     const role = message.direction === "outbound" ? "assistant" : "user";
     const content = getHistoryContent(message);
+    const messageChars = content.length + role.length + 16;
 
-    if (content) {
-      messages.push({ role, content });
+    if (usedChars + messageChars > maxPromptChars) {
+      continue;
     }
-  });
 
-  return messages;
-}
-
-function fitTelegramMessageText(text) {
-  const trimmedText = getString(text);
-
-  if (trimmedText.length <= telegramMaxMessageLength) {
-    return trimmedText;
+    selectedHistory.push({ role, content });
+    usedChars += messageChars;
   }
 
-  return truncateText(trimmedText, safeTelegramMessageLength);
+  const messages = [systemMessage, ...selectedHistory.reverse()];
+
+  return {
+    messages,
+    promptTokensEstimate: estimateTokensFromMessages(messages),
+  };
 }
 
 async function loadKnowledgeContext(context) {
@@ -246,7 +522,337 @@ async function loadKnowledgeContext(context) {
     ),
   ]);
 
-  return buildKnowledgeContext(generalSources, tables);
+  return buildKnowledgeContext(
+    generalSources,
+    tables,
+    getString(context.inboundMessage.text),
+  );
+}
+
+function extractJsonObject(text) {
+  const sanitizedText = stripReasoning(text);
+  const firstBraceIndex = sanitizedText.indexOf("{");
+  const lastBraceIndex = sanitizedText.lastIndexOf("}");
+
+  if (firstBraceIndex === -1 || lastBraceIndex <= firstBraceIndex) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(sanitizedText.slice(firstBraceIndex, lastBraceIndex + 1));
+  } catch {
+    return null;
+  }
+}
+
+function normalizeStringArray(value) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .filter((item) => typeof item === "string" && item.trim())
+    .map((item) => truncateText(item.trim(), maxImportantValueLength))
+    .slice(0, maxImportantArrayItems);
+}
+
+function normalizeImportantData(value) {
+  const data = isRecord(value) ? value : {};
+  const normalized = {};
+  const knownKeys = ["needs", "facts", "preferences", "openQuestions", "risks"];
+
+  knownKeys.forEach((key) => {
+    normalized[key] = normalizeStringArray(data[key]);
+  });
+
+  Object.entries(data).forEach(([key, entryValue]) => {
+    if (knownKeys.includes(key) || typeof key !== "string" || key.length > 40) {
+      return;
+    }
+
+    if (typeof entryValue === "string" && entryValue.trim()) {
+      normalized[key] = truncateText(entryValue.trim(), maxImportantValueLength);
+      return;
+    }
+
+    if (Array.isArray(entryValue)) {
+      normalized[key] = normalizeStringArray(entryValue);
+    }
+  });
+
+  return normalized;
+}
+
+function normalizeMemoryUpdate(payload, activeTopic, inboundText, replyText) {
+  const fallbackTitle =
+    truncateText(inboundText.split(/[.!?\n]/)[0], maxMemoryTitleLength) ||
+    activeTopic?.title ||
+    "Telegram conversation";
+  const fallbackSummary = truncateByTokens(
+    [
+      activeTopic?.summary || "",
+      `User: ${truncateByTokens(inboundText, 90)}`,
+      `Assistant: ${truncateByTokens(replyText, 90)}`,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+    maxMemorySummaryTokens,
+  );
+
+  if (!isRecord(payload)) {
+    return {
+      continueTopic: true,
+      title: fallbackTitle,
+      summary: fallbackSummary,
+      importantData: activeTopic?.importantData || normalizeImportantData({}),
+      tags: activeTopic?.tags || [],
+    };
+  }
+
+  return {
+    continueTopic: payload.continueTopic !== false,
+    title:
+      truncateText(getString(payload.title), maxMemoryTitleLength) ||
+      fallbackTitle,
+    summary:
+      truncateByTokens(getString(payload.summary), maxMemorySummaryTokens) ||
+      fallbackSummary,
+    importantData: normalizeImportantData(
+      isRecord(payload.importantData)
+        ? payload.importantData
+        : activeTopic?.importantData,
+    ),
+    tags: normalizeStringArray(payload.tags).slice(0, 8),
+  };
+}
+
+function buildMemoryUpdateMessages(context, activeTopic, inboundText, replyText) {
+  const contactLabel =
+    context.contact.displayName ||
+    context.contact.username ||
+    context.contact.firstName ||
+    context.conversation.title ||
+    context.conversation.externalConversationId;
+  const currentTopic = activeTopic
+    ? {
+        title: activeTopic.title,
+        summary: activeTopic.summary,
+        importantData: activeTopic.importantData,
+        tags: activeTopic.tags,
+        messageCount: activeTopic.messageCount,
+      }
+    : null;
+  const payload = {
+    contact: {
+      label: contactLabel,
+      username: context.contact.username,
+      languageCode: context.contact.languageCode,
+    },
+    currentTopic,
+    latestTurn: {
+      user: truncateByTokens(inboundText, 320),
+      assistant: truncateByTokens(replyText, 260),
+    },
+  };
+
+  return [
+    {
+      role: "system",
+      content: [
+        "Update compact owner-visible conversation memory.",
+        "Return JSON only. No markdown. No reasoning. No <think> tags.",
+        "Schema: {\"continueTopic\":boolean,\"title\":string,\"summary\":string,\"importantData\":{\"needs\":string[],\"facts\":string[],\"preferences\":string[],\"openQuestions\":string[],\"risks\":string[]},\"tags\":string[]}.",
+        "Set continueTopic=false only when the latest turn clearly starts a new subject.",
+        "Keep summary under 120 words and important data factual.",
+      ].join("\n"),
+    },
+    {
+      role: "user",
+      content: JSON.stringify(payload),
+    },
+  ];
+}
+
+async function saveMemoryTopic({
+  context,
+  activeTopic,
+  memoryUpdate,
+  tokenCountEstimate,
+  lastMessageId,
+  lastMessageAt,
+}) {
+  const shouldStartNewTopic =
+    activeTopic &&
+    memoryUpdate.continueTopic === false &&
+    activeTopic.messageCount >= env.ai.memoryMinMessagesBeforeNewTopic;
+  const messageCountIncrement = 2;
+
+  if (shouldStartNewTopic) {
+    await telegramAiReplyModel.archiveConversationMemoryTopic(activeTopic.id);
+  }
+
+  if (!activeTopic || shouldStartNewTopic) {
+    try {
+      return await telegramAiReplyModel.insertConversationMemoryTopic({
+        context,
+        title: memoryUpdate.title,
+        summary: memoryUpdate.summary,
+        importantData: memoryUpdate.importantData,
+        tags: memoryUpdate.tags,
+        messageCountIncrement,
+        tokenCountEstimate,
+        lastMessageId,
+        lastMessageAt,
+      });
+    } catch (error) {
+      if (error.code !== "23505") {
+        throw error;
+      }
+
+      const currentTopic =
+        await telegramAiReplyModel.getActiveConversationMemoryTopic(context);
+
+      if (!currentTopic) {
+        throw error;
+      }
+
+      return telegramAiReplyModel.updateConversationMemoryTopic({
+        topicId: currentTopic.id,
+        title: memoryUpdate.title,
+        summary: memoryUpdate.summary,
+        importantData: memoryUpdate.importantData,
+        tags: memoryUpdate.tags,
+        messageCountIncrement,
+        tokenCountEstimate,
+        lastMessageId,
+        lastMessageAt,
+      });
+    }
+  }
+
+  return telegramAiReplyModel.updateConversationMemoryTopic({
+    topicId: activeTopic.id,
+    title: memoryUpdate.title,
+    summary: memoryUpdate.summary,
+    importantData: memoryUpdate.importantData,
+    tags: memoryUpdate.tags,
+    messageCountIncrement,
+    tokenCountEstimate,
+    lastMessageId,
+    lastMessageAt,
+  });
+}
+
+async function updateConversationMemory({
+  context,
+  activeTopic,
+  inboundText,
+  replyText,
+  outboundMessageId,
+  jobMeta,
+}) {
+  const messages = buildMemoryUpdateMessages(
+    context,
+    activeTopic,
+    inboundText,
+    replyText,
+  );
+  const promptTokensEstimate = estimateTokensFromMessages(messages);
+  const memoryRunId = await telegramAiReplyModel.insertAiRun({
+    context,
+    runType: "memory_update",
+    jobId: jobMeta.id || null,
+    promptTokensEstimate,
+    maxPromptTokens: Math.min(promptTokensEstimate, env.ai.maxPromptTokens),
+    maxCompletionTokens: env.ai.memoryUpdateMaxCompletionTokens,
+    memoryTopicId: activeTopic?.id || null,
+    metadata: {
+      outboundMessageId,
+      currentTopicId: activeTopic?.id || null,
+    },
+  });
+  let savedTopic = null;
+
+  try {
+    const groqMemory = await generateGroqChatCompletion(messages, {
+      temperature: 0.1,
+      maxCompletionTokens: env.ai.memoryUpdateMaxCompletionTokens,
+    });
+    const memoryUpdate = normalizeMemoryUpdate(
+      extractJsonObject(groqMemory.text),
+      activeTopic,
+      inboundText,
+      replyText,
+    );
+
+    savedTopic = await saveMemoryTopic({
+      context,
+      activeTopic,
+      memoryUpdate,
+      tokenCountEstimate:
+        estimateTokensFromText(inboundText) + estimateTokensFromText(replyText),
+      lastMessageId: outboundMessageId,
+      lastMessageAt: new Date().toISOString(),
+    });
+
+    await telegramAiReplyModel.updateAiRun(memoryRunId, {
+      status: "succeeded",
+      model: groqMemory.model,
+      completionId: groqMemory.id,
+      memoryTopicId: savedTopic?.id || null,
+      promptTokens: groqMemory.usage?.promptTokens,
+      completionTokens: groqMemory.usage?.completionTokens,
+      totalTokens: groqMemory.usage?.totalTokens,
+      completionTokensEstimate: estimateTokensFromText(groqMemory.text),
+      totalTokensEstimate:
+        promptTokensEstimate + estimateTokensFromText(groqMemory.text),
+      metadata: {
+        fallbackSaved: false,
+      },
+    });
+  } catch (error) {
+    const fallbackUpdate = normalizeMemoryUpdate(
+      null,
+      activeTopic,
+      inboundText,
+      replyText,
+    );
+
+    try {
+      savedTopic = await saveMemoryTopic({
+        context,
+        activeTopic,
+        memoryUpdate: fallbackUpdate,
+        tokenCountEstimate:
+          estimateTokensFromText(inboundText) + estimateTokensFromText(replyText),
+        lastMessageId: outboundMessageId,
+        lastMessageAt: new Date().toISOString(),
+      });
+    } catch (saveError) {
+      console.error(`Telegram memory fallback failed: ${getErrorMessage(saveError)}`);
+    }
+
+    await telegramAiReplyModel.updateAiRun(memoryRunId, {
+      status: "failed",
+      memoryTopicId: savedTopic?.id || activeTopic?.id || null,
+      error: getErrorMessage(error),
+      metadata: {
+        fallbackSaved: Boolean(savedTopic),
+      },
+    });
+  }
+
+  return savedTopic;
+}
+
+async function markSkippedRun(context, reason, jobMeta) {
+  await telegramAiReplyModel.insertAiRun({
+    context,
+    runType: "telegram_reply",
+    status: "skipped",
+    jobId: jobMeta.id || null,
+    metadata: { reason },
+  });
 }
 
 async function processTelegramAiReplyJob(jobData, jobMeta = {}) {
@@ -261,6 +867,7 @@ async function processTelegramAiReplyJob(jobData, jobMeta = {}) {
   }
 
   if (context.agent.status !== "active") {
+    await markSkippedRun(context, "agent_inactive", jobMeta);
     return { skipped: true, reason: "agent_inactive" };
   }
 
@@ -271,42 +878,130 @@ async function processTelegramAiReplyJob(jobData, jobMeta = {}) {
     );
 
   if (alreadyReplied) {
+    await markSkippedRun(context, "already_replied", jobMeta);
     return { skipped: true, reason: "already_replied" };
   }
 
   const botToken = decryptSecret(context.integration.encryptedToken);
-  const [history, knowledgeContext] = await Promise.all([
+  const [history, knowledgeContext, activeMemoryTopic] = await Promise.all([
     telegramAiReplyModel.listConversationMessages(
       context.conversation.id,
       env.ai.maxHistoryMessages,
     ),
     loadKnowledgeContext(context),
+    telegramAiReplyModel.getActiveConversationMemoryTopic(context),
   ]);
-  const groqReply = await generateGroqChatCompletion(
-    buildGroqMessages(context, history, knowledgeContext),
+  const prompt = buildGroqMessages(
+    context,
+    history,
+    knowledgeContext,
+    activeMemoryTopic,
   );
-  const replyText = fitTelegramMessageText(groqReply.text);
-  const sentMessage = await sendTelegramMessage(botToken, {
-    chatId: context.conversation.externalConversationId,
-    text: replyText,
+  const replyRunId = await telegramAiReplyModel.insertAiRun({
+    context,
+    runType: "telegram_reply",
+    jobId: jobMeta.id || null,
+    promptTokensEstimate: prompt.promptTokensEstimate,
+    maxPromptTokens: env.ai.maxPromptTokens,
+    maxCompletionTokens: env.ai.maxCompletionTokens,
+    knowledgeSourceCount: knowledgeContext.sourceCount,
+    memoryTopicId: activeMemoryTopic?.id || null,
+    metadata: {
+      telegramUpdateId: jobData.telegramUpdateId || null,
+      budgets: {
+        maxPromptTokens: env.ai.maxPromptTokens,
+        maxCompletionTokens: env.ai.maxCompletionTokens,
+        maxKnowledgeContextTokens: env.ai.maxKnowledgeContextTokens,
+        maxMemoryContextTokens: env.ai.maxMemoryContextTokens,
+      },
+      knowledgeSources: knowledgeContext.entries,
+    },
   });
-  const outboundMessageId =
-    await telegramAiReplyModel.insertOutboundTelegramMessage({
-      context,
-      telegramMessage: sentMessage,
+  let groqReply = null;
+
+  try {
+    groqReply = await generateGroqChatCompletion(prompt.messages, {
+      maxCompletionTokens: env.ai.maxCompletionTokens,
+    });
+    const rawReplyText = getString(groqReply.text);
+    const sanitizedReplyText = stripReasoning(rawReplyText);
+    const replyText = fitTelegramMessageText(groqReply.text);
+    const sentMessage = await sendTelegramMessage(botToken, {
+      chatId: context.conversation.externalConversationId,
       text: replyText,
-      aiMetadata: {
-        provider: "groq",
-        model: groqReply.model,
-        completionId: groqReply.id,
-        jobId: jobMeta.id || null,
+    });
+    const outboundMessageId =
+      await telegramAiReplyModel.insertOutboundTelegramMessage({
+        context,
+        telegramMessage: sentMessage,
+        text: replyText,
+        aiMetadata: {
+          provider: "groq",
+          model: groqReply.model,
+          completionId: groqReply.id,
+          jobId: jobMeta.id || null,
+          promptTokensEstimate: prompt.promptTokensEstimate,
+          completionTokensEstimate: estimateTokensFromText(replyText),
+          knowledgeSourceCount: knowledgeContext.sourceCount,
+          memoryTopicId: activeMemoryTopic?.id || null,
+        },
+      });
+
+    await telegramAiReplyModel.updateAiRun(replyRunId, {
+      status: "succeeded",
+      model: groqReply.model,
+      completionId: groqReply.id,
+      outboundMessageId,
+      memoryTopicId: activeMemoryTopic?.id || null,
+      promptTokens: groqReply.usage?.promptTokens,
+      completionTokens: groqReply.usage?.completionTokens,
+      totalTokens: groqReply.usage?.totalTokens,
+      completionTokensEstimate: estimateTokensFromText(replyText),
+      totalTokensEstimate:
+        prompt.promptTokensEstimate + estimateTokensFromText(replyText),
+      metadata: {
+        sanitizedReasoning: sanitizedReplyText !== rawReplyText,
+        truncatedForTelegram: replyText.length < sanitizedReplyText.length,
       },
     });
 
-  return {
-    sent: Boolean(outboundMessageId),
-    outboundMessageId,
-  };
+    const memoryTopic = await updateConversationMemory({
+      context,
+      activeTopic: activeMemoryTopic,
+      inboundText: getString(context.inboundMessage.text),
+      replyText,
+      outboundMessageId,
+      jobMeta,
+    });
+
+    if (memoryTopic?.id && memoryTopic.id !== activeMemoryTopic?.id) {
+      await telegramAiReplyModel.updateAiRun(replyRunId, {
+        memoryTopicId: memoryTopic.id,
+        metadata: {
+          memoryTopicId: memoryTopic.id,
+        },
+      });
+    }
+
+    return {
+      sent: Boolean(outboundMessageId),
+      outboundMessageId,
+      knowledgeSourceCount: knowledgeContext.sourceCount,
+      memoryTopicId: memoryTopic?.id || activeMemoryTopic?.id || null,
+    };
+  } catch (error) {
+    await telegramAiReplyModel.updateAiRun(replyRunId, {
+      status: "failed",
+      model: groqReply?.model,
+      completionId: groqReply?.id,
+      promptTokens: groqReply?.usage?.promptTokens,
+      completionTokens: groqReply?.usage?.completionTokens,
+      totalTokens: groqReply?.usage?.totalTokens,
+      error: getErrorMessage(error),
+    });
+
+    throw error;
+  }
 }
 
 module.exports = {

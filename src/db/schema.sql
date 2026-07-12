@@ -199,6 +199,61 @@ CREATE TABLE IF NOT EXISTS agent_channel_messages (
   CONSTRAINT one_channel_message_per_external_id UNIQUE (conversation_id, direction, external_message_id)
 );
 
+CREATE TABLE IF NOT EXISTS agent_conversation_memory_topics (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id TEXT NOT NULL,
+  workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  integration_id UUID NOT NULL REFERENCES agent_channel_integrations(id) ON DELETE CASCADE,
+  conversation_id UUID NOT NULL REFERENCES agent_channel_conversations(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT 'General',
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'archived')),
+  summary TEXT NOT NULL DEFAULT '',
+  important_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+  tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+  message_count INTEGER NOT NULL DEFAULT 0 CHECK (message_count >= 0),
+  token_count_estimate INTEGER NOT NULL DEFAULT 0 CHECK (token_count_estimate >= 0),
+  last_message_id UUID REFERENCES agent_channel_messages(id) ON DELETE SET NULL,
+  last_message_at TIMESTAMPTZ,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  ended_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ai_runs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id TEXT NOT NULL,
+  workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  agent_id UUID REFERENCES agents(id) ON DELETE SET NULL,
+  integration_id UUID REFERENCES agent_channel_integrations(id) ON DELETE SET NULL,
+  conversation_id UUID REFERENCES agent_channel_conversations(id) ON DELETE SET NULL,
+  inbound_message_id UUID REFERENCES agent_channel_messages(id) ON DELETE SET NULL,
+  outbound_message_id UUID REFERENCES agent_channel_messages(id) ON DELETE SET NULL,
+  memory_topic_id UUID REFERENCES agent_conversation_memory_topics(id) ON DELETE SET NULL,
+  run_type TEXT NOT NULL CHECK (run_type IN ('telegram_reply', 'memory_update')),
+  provider TEXT NOT NULL DEFAULT 'groq',
+  model TEXT,
+  status TEXT NOT NULL CHECK (status IN ('started', 'succeeded', 'failed', 'skipped')),
+  job_id TEXT,
+  completion_id TEXT,
+  prompt_tokens INTEGER CHECK (prompt_tokens IS NULL OR prompt_tokens >= 0),
+  completion_tokens INTEGER CHECK (completion_tokens IS NULL OR completion_tokens >= 0),
+  total_tokens INTEGER CHECK (total_tokens IS NULL OR total_tokens >= 0),
+  prompt_tokens_estimate INTEGER NOT NULL DEFAULT 0 CHECK (prompt_tokens_estimate >= 0),
+  completion_tokens_estimate INTEGER NOT NULL DEFAULT 0 CHECK (completion_tokens_estimate >= 0),
+  total_tokens_estimate INTEGER NOT NULL DEFAULT 0 CHECK (total_tokens_estimate >= 0),
+  max_prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK (max_prompt_tokens >= 0),
+  max_completion_tokens INTEGER NOT NULL DEFAULT 0 CHECK (max_completion_tokens >= 0),
+  knowledge_source_count INTEGER NOT NULL DEFAULT 0 CHECK (knowledge_source_count >= 0),
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  error TEXT,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  completed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 ALTER TABLE agent_channel_integrations
   ADD COLUMN IF NOT EXISTS webhook_status TEXT NOT NULL DEFAULT 'not_configured';
 
@@ -433,6 +488,25 @@ CREATE INDEX IF NOT EXISTS agent_channel_messages_conversation_created_idx
 CREATE INDEX IF NOT EXISTS agent_channel_messages_agent_created_idx
   ON agent_channel_messages (account_id, workspace_id, agent_id, created_at DESC);
 
+CREATE INDEX IF NOT EXISTS agent_conversation_memory_topics_conversation_idx
+  ON agent_conversation_memory_topics (conversation_id, updated_at DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_memory_topic_per_conversation
+  ON agent_conversation_memory_topics (conversation_id)
+  WHERE status = 'open';
+
+CREATE INDEX IF NOT EXISTS agent_conversation_memory_topics_agent_updated_idx
+  ON agent_conversation_memory_topics (account_id, workspace_id, agent_id, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS ai_runs_workspace_created_idx
+  ON ai_runs (account_id, workspace_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS ai_runs_conversation_created_idx
+  ON ai_runs (conversation_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS ai_runs_status_created_idx
+  ON ai_runs (status, created_at DESC);
+
 DROP TRIGGER IF EXISTS set_workspaces_updated_at ON workspaces;
 CREATE TRIGGER set_workspaces_updated_at
 BEFORE UPDATE ON workspaces
@@ -476,4 +550,14 @@ FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 DROP TRIGGER IF EXISTS set_agent_channel_conversations_updated_at ON agent_channel_conversations;
 CREATE TRIGGER set_agent_channel_conversations_updated_at
 BEFORE UPDATE ON agent_channel_conversations
+FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+DROP TRIGGER IF EXISTS set_agent_conversation_memory_topics_updated_at ON agent_conversation_memory_topics;
+CREATE TRIGGER set_agent_conversation_memory_topics_updated_at
+BEFORE UPDATE ON agent_conversation_memory_topics
+FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+DROP TRIGGER IF EXISTS set_ai_runs_updated_at ON ai_runs;
+CREATE TRIGGER set_ai_runs_updated_at
+BEFORE UPDATE ON ai_runs
 FOR EACH ROW EXECUTE FUNCTION set_updated_at();

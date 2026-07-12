@@ -2,7 +2,7 @@ const { env } = require("../config/env");
 
 const groqChatCompletionsUrl =
   "https://api.groq.com/openai/v1/chat/completions";
-const defaultMaxCompletionTokens = 700;
+const defaultTemperature = 0.35;
 
 class GroqChatError extends Error {
   constructor(statusCode, message) {
@@ -69,15 +69,48 @@ function getCompletionText(payload) {
   return "";
 }
 
+function getUsage(payload) {
+  if (!isRecord(payload?.usage)) {
+    return null;
+  }
+
+  return {
+    promptTokens:
+      typeof payload.usage.prompt_tokens === "number"
+        ? payload.usage.prompt_tokens
+        : null,
+    completionTokens:
+      typeof payload.usage.completion_tokens === "number"
+        ? payload.usage.completion_tokens
+        : null,
+    totalTokens:
+      typeof payload.usage.total_tokens === "number"
+        ? payload.usage.total_tokens
+        : null,
+  };
+}
+
+function normalizePositiveInteger(value, fallback) {
+  return Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
 async function generateGroqChatCompletion(
   messages,
-  { timeoutMs = env.ai.responseTimeoutMs } = {},
+  {
+    timeoutMs = env.ai.responseTimeoutMs,
+    temperature = defaultTemperature,
+    maxCompletionTokens = env.ai.maxCompletionTokens,
+  } = {},
 ) {
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new GroqChatError(500, "Groq messages are required.");
   }
 
   const model = getGroqModel();
+  const completionTokenLimit = normalizePositiveInteger(
+    maxCompletionTokens,
+    env.ai.maxCompletionTokens,
+  );
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   let response;
@@ -93,8 +126,8 @@ async function generateGroqChatCompletion(
       body: JSON.stringify({
         model,
         messages,
-        temperature: 0.4,
-        max_completion_tokens: defaultMaxCompletionTokens,
+        temperature,
+        max_completion_tokens: completionTokenLimit,
       }),
       signal: controller.signal,
     });
@@ -124,6 +157,7 @@ async function generateGroqChatCompletion(
     id: typeof payload.id === "string" ? payload.id : null,
     model: typeof payload.model === "string" ? payload.model : model,
     text,
+    usage: getUsage(payload),
   };
 }
 

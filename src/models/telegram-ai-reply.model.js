@@ -35,6 +35,15 @@ function mapReplyContext(row) {
       title: row.conversation_title,
       metadata: row.conversation_metadata || {},
     },
+    contact: {
+      id: row.contact_id,
+      displayName: row.contact_display_name,
+      username: row.contact_username,
+      firstName: row.contact_first_name,
+      lastName: row.contact_last_name,
+      languageCode: row.contact_language_code,
+      profile: row.contact_profile || {},
+    },
     inboundMessage: {
       id: row.inbound_message_id,
       contactId: row.inbound_contact_id,
@@ -77,10 +86,39 @@ function mapKnowledgeTable(row) {
   return {
     id: row.id,
     name: row.name,
+    mode: "medium",
     sheetName: row.sheet_name,
     groupByColumnId: row.group_by_column_id,
     columns: row.columns || [],
     rows: row.rows || [],
+  };
+}
+
+function mapMemoryTopic(row) {
+  if (!row) {
+    return null;
+  }
+
+  return {
+    id: row.id,
+    accountId: row.account_id,
+    workspaceId: row.workspace_id,
+    agentId: row.agent_id,
+    integrationId: row.integration_id,
+    conversationId: row.conversation_id,
+    title: row.title,
+    status: row.status,
+    summary: row.summary,
+    importantData: row.important_data || {},
+    tags: row.tags || [],
+    messageCount: Number(row.message_count || 0),
+    tokenCountEstimate: Number(row.token_count_estimate || 0),
+    lastMessageId: row.last_message_id,
+    lastMessageAt: row.last_message_at,
+    startedAt: row.started_at,
+    endedAt: row.ended_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -108,6 +146,13 @@ async function getTelegramAiReplyContext({
         c.conversation_type,
         c.title AS conversation_title,
         c.metadata AS conversation_metadata,
+        contact.id AS contact_id,
+        contact.display_name AS contact_display_name,
+        contact.username AS contact_username,
+        contact.first_name AS contact_first_name,
+        contact.last_name AS contact_last_name,
+        contact.language_code AS contact_language_code,
+        contact.profile AS contact_profile,
         m.id AS inbound_message_id,
         m.contact_id AS inbound_contact_id,
         m.external_message_id AS inbound_external_message_id,
@@ -131,6 +176,8 @@ async function getTelegramAiReplyContext({
         ON cs.agent_id = a.id
        AND cs.account_id = a.account_id
        AND cs.workspace_id = a.workspace_id
+      LEFT JOIN agent_channel_contacts contact
+        ON contact.id = c.contact_id
       WHERE i.id = $1
         AND c.id = $2
         AND m.id = $3
@@ -307,11 +354,277 @@ async function insertOutboundTelegramMessage({
   return messageId;
 }
 
+async function getActiveConversationMemoryTopic(context) {
+  const result = await query(
+    `
+      SELECT *
+      FROM agent_conversation_memory_topics
+      WHERE account_id = $1
+        AND workspace_id = $2
+        AND agent_id = $3
+        AND integration_id = $4
+        AND conversation_id = $5
+        AND status = 'open'
+      ORDER BY updated_at DESC
+      LIMIT 1
+    `,
+    [
+      context.integration.accountId,
+      context.integration.workspaceId,
+      context.integration.agentId,
+      context.integration.id,
+      context.conversation.id,
+    ],
+  );
+
+  return mapMemoryTopic(result.rows[0]);
+}
+
+async function archiveConversationMemoryTopic(topicId) {
+  await query(
+    `
+      UPDATE agent_conversation_memory_topics
+      SET status = 'archived', ended_at = COALESCE(ended_at, NOW())
+      WHERE id = $1
+    `,
+    [topicId],
+  );
+}
+
+async function insertConversationMemoryTopic({
+  context,
+  title,
+  summary,
+  importantData,
+  tags,
+  messageCountIncrement,
+  tokenCountEstimate,
+  lastMessageId,
+  lastMessageAt,
+}) {
+  const result = await query(
+    `
+      INSERT INTO agent_conversation_memory_topics (
+        account_id,
+        workspace_id,
+        agent_id,
+        integration_id,
+        conversation_id,
+        title,
+        summary,
+        important_data,
+        tags,
+        message_count,
+        token_count_estimate,
+        last_message_id,
+        last_message_at
+      )
+      VALUES (
+        $1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb,
+        $10, $11, $12, $13
+      )
+      RETURNING *
+    `,
+    [
+      context.integration.accountId,
+      context.integration.workspaceId,
+      context.integration.agentId,
+      context.integration.id,
+      context.conversation.id,
+      title,
+      summary,
+      JSON.stringify(importantData),
+      JSON.stringify(tags),
+      messageCountIncrement,
+      tokenCountEstimate,
+      lastMessageId,
+      lastMessageAt,
+    ],
+  );
+
+  return mapMemoryTopic(result.rows[0]);
+}
+
+async function updateConversationMemoryTopic({
+  topicId,
+  title,
+  summary,
+  importantData,
+  tags,
+  messageCountIncrement,
+  tokenCountEstimate,
+  lastMessageId,
+  lastMessageAt,
+}) {
+  const result = await query(
+    `
+      UPDATE agent_conversation_memory_topics
+      SET
+        title = $2,
+        summary = $3,
+        important_data = $4::jsonb,
+        tags = $5::jsonb,
+        message_count = message_count + $6,
+        token_count_estimate = token_count_estimate + $7,
+        last_message_id = $8,
+        last_message_at = $9
+      WHERE id = $1
+      RETURNING *
+    `,
+    [
+      topicId,
+      title,
+      summary,
+      JSON.stringify(importantData),
+      JSON.stringify(tags),
+      messageCountIncrement,
+      tokenCountEstimate,
+      lastMessageId,
+      lastMessageAt,
+    ],
+  );
+
+  return mapMemoryTopic(result.rows[0]);
+}
+
+async function insertAiRun({
+  context,
+  runType,
+  status = "started",
+  jobId = null,
+  promptTokensEstimate = 0,
+  completionTokensEstimate = 0,
+  totalTokensEstimate = 0,
+  maxPromptTokens = 0,
+  maxCompletionTokens = 0,
+  knowledgeSourceCount = 0,
+  memoryTopicId = null,
+  metadata = {},
+}) {
+  const isCompleted = ["succeeded", "failed", "skipped"].includes(status);
+  const result = await query(
+    `
+      INSERT INTO ai_runs (
+        account_id,
+        workspace_id,
+        agent_id,
+        integration_id,
+        conversation_id,
+        inbound_message_id,
+        memory_topic_id,
+        run_type,
+        status,
+        job_id,
+        prompt_tokens_estimate,
+        completion_tokens_estimate,
+        total_tokens_estimate,
+        max_prompt_tokens,
+        max_completion_tokens,
+        knowledge_source_count,
+        metadata,
+        completed_at
+      )
+      VALUES (
+        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+        $11, $12, $13, $14, $15, $16, $17::jsonb,
+        CASE WHEN $18 THEN NOW() ELSE NULL END
+      )
+      RETURNING id
+    `,
+    [
+      context.integration.accountId,
+      context.integration.workspaceId,
+      context.integration.agentId,
+      context.integration.id,
+      context.conversation.id,
+      context.inboundMessage.id,
+      memoryTopicId,
+      runType,
+      status,
+      jobId,
+      promptTokensEstimate,
+      completionTokensEstimate,
+      totalTokensEstimate,
+      maxPromptTokens,
+      maxCompletionTokens,
+      knowledgeSourceCount,
+      JSON.stringify(metadata),
+      isCompleted,
+    ],
+  );
+
+  return result.rows[0]?.id ?? null;
+}
+
+async function updateAiRun(runId, fields) {
+  if (!runId) {
+    return;
+  }
+
+  const assignments = [];
+  const values = [runId];
+
+  function addAssignment(column, value, cast = "") {
+    values.push(value);
+    assignments.push(`${column} = $${values.length}${cast}`);
+  }
+
+  Object.entries({
+    status: fields.status,
+    model: fields.model,
+    completion_id: fields.completionId,
+    outbound_message_id: fields.outboundMessageId,
+    memory_topic_id: fields.memoryTopicId,
+    prompt_tokens: fields.promptTokens,
+    completion_tokens: fields.completionTokens,
+    total_tokens: fields.totalTokens,
+    prompt_tokens_estimate: fields.promptTokensEstimate,
+    completion_tokens_estimate: fields.completionTokensEstimate,
+    total_tokens_estimate: fields.totalTokensEstimate,
+    max_prompt_tokens: fields.maxPromptTokens,
+    max_completion_tokens: fields.maxCompletionTokens,
+    knowledge_source_count: fields.knowledgeSourceCount,
+    error: fields.error,
+  }).forEach(([column, value]) => {
+    if (value !== undefined) {
+      addAssignment(column, value);
+    }
+  });
+
+  if (fields.metadata !== undefined) {
+    values.push(JSON.stringify(fields.metadata));
+    assignments.push(`metadata = metadata || $${values.length}::jsonb`);
+  }
+
+  if (["succeeded", "failed", "skipped"].includes(fields.status)) {
+    assignments.push("completed_at = COALESCE(completed_at, NOW())");
+  }
+
+  if (assignments.length === 0) {
+    return;
+  }
+
+  await query(
+    `
+      UPDATE ai_runs
+      SET ${assignments.join(", ")}
+      WHERE id = $1
+    `,
+    values,
+  );
+}
+
 module.exports = {
   getTelegramAiReplyContext,
+  archiveConversationMemoryTopic,
+  getActiveConversationMemoryTopic,
   hasOutboundReplyForInboundMessage,
+  insertAiRun,
+  insertConversationMemoryTopic,
   insertOutboundTelegramMessage,
   listConversationMessages,
   listGeneralKnowledgeSourcesByIds,
   listKnowledgeTablesByIds,
+  updateAiRun,
+  updateConversationMemoryTopic,
 };
