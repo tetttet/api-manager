@@ -1,4 +1,7 @@
 const telegramWebhookModel = require("../models/telegram-webhook.model");
+const {
+  enqueueTelegramAiReplyJob,
+} = require("../queues/telegram-ai.queue");
 const { normalizeTelegramUpdate } = require("../services/telegram-update-normalizer.service");
 const { verifyTelegramWebhookSecret } = require("../services/telegram-webhook-secret.service");
 const { createHttpError } = require("../utils/http-error");
@@ -45,12 +48,29 @@ async function receiveTelegramUpdate(req, res, next) {
       normalizedUpdate,
       rawUpdate: req.body,
     });
+    let replyQueued = false;
+
+    if (result.messageId && result.conversationId) {
+      await enqueueTelegramAiReplyJob({
+        integrationId: integration.id,
+        accountId: integration.accountId,
+        workspaceId: integration.workspaceId,
+        agentId: integration.agentId,
+        telegramUpdateId: normalizedUpdate.updateId,
+        updateRowId: result.updateRowId,
+        contactId: result.contactId,
+        conversationId: result.conversationId,
+        inboundMessageId: result.messageId,
+      });
+      replyQueued = true;
+    }
 
     res.json({
       ok: true,
       duplicate: result.duplicate,
       status: result.status,
       messageCreated: result.messageCreated,
+      replyQueued,
     });
   } catch (error) {
     next(error);

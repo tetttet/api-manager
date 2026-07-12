@@ -16,6 +16,18 @@ function getString(value) {
   return typeof value === "string" ? value : "";
 }
 
+function getIdString(value) {
+  if (typeof value === "number" && Number.isSafeInteger(value)) {
+    return String(value);
+  }
+
+  if (typeof value === "string" && value.trim()) {
+    return value.trim();
+  }
+
+  return null;
+}
+
 function getBoolean(value) {
   return typeof value === "boolean" ? value : false;
 }
@@ -41,6 +53,28 @@ function normalizeTelegramBot(result) {
     canJoinGroups: getBoolean(result.can_join_groups),
     canReadAllGroupMessages: getBoolean(result.can_read_all_group_messages),
     supportsInlineQueries: getBoolean(result.supports_inline_queries),
+  };
+}
+
+function normalizeTelegramSentMessage(result) {
+  const messageId = getIdString(result.message_id);
+
+  if (!messageId) {
+    throw new TelegramApiError(
+      502,
+      "Telegram message response did not include message id.",
+    );
+  }
+
+  const date =
+    typeof result.date === "number" && Number.isSafeInteger(result.date)
+      ? new Date(result.date * 1000)
+      : new Date();
+
+  return {
+    messageId,
+    sentAt: date,
+    rawMessage: result,
   };
 }
 
@@ -176,9 +210,52 @@ async function deleteTelegramWebhook(botToken, timeoutMs = defaultTimeoutMs) {
   return true;
 }
 
+async function sendTelegramMessage(
+  botToken,
+  { chatId, text },
+  timeoutMs = defaultTimeoutMs,
+) {
+  const telegramChatId = getString(chatId).trim();
+  const messageText = getString(text).trim();
+
+  if (!telegramChatId) {
+    throw new TelegramApiError(500, "Telegram chat id is required.");
+  }
+
+  if (!messageText) {
+    throw new TelegramApiError(500, "Telegram message text is required.");
+  }
+
+  const { response, payload } = await requestTelegramBotApi(
+    botToken,
+    "sendMessage",
+    {
+      chat_id: telegramChatId,
+      text: messageText,
+    },
+    timeoutMs,
+  );
+
+  if (
+    !response.ok ||
+    !isRecord(payload) ||
+    payload.ok !== true ||
+    !isRecord(payload.result)
+  ) {
+    throw getTelegramFailure(
+      payload,
+      response.status,
+      "Telegram message sending failed.",
+    );
+  }
+
+  return normalizeTelegramSentMessage(payload.result);
+}
+
 module.exports = {
   TelegramApiError,
   deleteTelegramWebhook,
+  sendTelegramMessage,
   setTelegramWebhook,
   verifyTelegramBotToken,
 };

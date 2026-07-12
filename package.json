@@ -7,6 +7,8 @@
     "db:migrate": "node src/db/migrate.js",
     "test": "echo \"Error: no test specified\" && exit 1",
     "dev": "nodemon index.js",
+    "dev:worker": "nodemon src/workers/telegram-ai.worker.js",
+    "worker": "node src/workers/telegram-ai.worker.js",
     "start": "node index.js"
   },
   "keywords": [],
@@ -15,10 +17,12 @@
   "type": "commonjs",
   "dependencies": {
     "@clerk/express": "^2.1.40",
+    "bullmq": "^5.80.2",
     "cloudinary": "^2.10.0",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
+    "ioredis": "^5.11.1",
     "multer": "^2.2.0",
     "pg": "^8.22.0"
   },

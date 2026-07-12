@@ -72,6 +72,44 @@ async function markTelegramUpdateProcessed(client, updateRowId, status) {
   );
 }
 
+async function getTelegramInboundMessageForUpdate(
+  client,
+  integrationId,
+  telegramUpdateId,
+) {
+  const result = await client.query(
+    `
+      SELECT
+        tu.id AS update_row_id,
+        m.id AS message_id,
+        m.contact_id,
+        m.conversation_id
+      FROM telegram_updates tu
+      JOIN agent_channel_messages m
+        ON m.integration_id = tu.integration_id
+       AND m.external_update_id = tu.telegram_update_id
+       AND m.direction = $3
+      WHERE tu.integration_id = $1
+        AND tu.telegram_update_id = $2
+      LIMIT 1
+    `,
+    [integrationId, telegramUpdateId, inboundDirection],
+  );
+
+  const row = result.rows[0];
+
+  if (!row) {
+    return null;
+  }
+
+  return {
+    updateRowId: row.update_row_id,
+    messageId: row.message_id,
+    contactId: row.contact_id,
+    conversationId: row.conversation_id,
+  };
+}
+
 async function touchIntegrationUpdateReceivedAt(client, integrationId) {
   await client.query(
     `
@@ -244,7 +282,7 @@ async function insertTelegramMessage(
     ],
   );
 
-  return result.rowCount > 0;
+  return result.rows[0]?.id ?? null;
 }
 
 async function incrementAgentMessageCount(client, integration) {
@@ -273,11 +311,21 @@ async function saveTelegramUpdate({ integration, normalizedUpdate, rawUpdate }) 
     );
 
     if (!updateRowId) {
+      const existingMessage = await getTelegramInboundMessageForUpdate(
+        client,
+        integration.id,
+        normalizedUpdate.updateId,
+      );
+
       await client.query("COMMIT");
       return {
         duplicate: true,
         status: "duplicate",
         messageCreated: false,
+        updateRowId: existingMessage?.updateRowId || null,
+        contactId: existingMessage?.contactId || null,
+        conversationId: existingMessage?.conversationId || null,
+        messageId: existingMessage?.messageId || null,
       };
     }
 
@@ -291,6 +339,10 @@ async function saveTelegramUpdate({ integration, normalizedUpdate, rawUpdate }) 
         duplicate: false,
         status: "ignored",
         messageCreated: false,
+        updateRowId,
+        contactId: null,
+        conversationId: null,
+        messageId: null,
       };
     }
 
@@ -307,7 +359,7 @@ async function saveTelegramUpdate({ integration, normalizedUpdate, rawUpdate }) 
       normalizedUpdate.conversation,
       normalizedUpdate.message.sentAt,
     );
-    const messageCreated = await insertTelegramMessage(
+    const messageId = await insertTelegramMessage(
       client,
       integration,
       contactId,
@@ -315,6 +367,7 @@ async function saveTelegramUpdate({ integration, normalizedUpdate, rawUpdate }) 
       normalizedUpdate.updateId,
       normalizedUpdate.message,
     );
+    const messageCreated = Boolean(messageId);
 
     if (messageCreated) {
       await incrementAgentMessageCount(client, integration);
@@ -327,6 +380,10 @@ async function saveTelegramUpdate({ integration, normalizedUpdate, rawUpdate }) 
       duplicate: false,
       status: "processed",
       messageCreated,
+      updateRowId,
+      contactId,
+      conversationId,
+      messageId,
     };
   } catch (error) {
     await client.query("ROLLBACK");
