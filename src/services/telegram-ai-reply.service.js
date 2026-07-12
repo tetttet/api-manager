@@ -14,8 +14,154 @@ const maxMemoryTitleLength = 90;
 const maxMemorySummaryTokens = 420;
 const maxImportantValueLength = 180;
 const maxImportantArrayItems = 10;
-const fallbackRowLimit = 8;
 const fallbackSourceLimit = 6;
+const directProductListLimit = 5;
+const directProductMatchLimit = 4;
+const directProductAlternativeLimit = 4;
+const directProductMinScore = 4;
+const directProductMinMatchRatio = 0.6;
+const searchStopWords = new Set([
+  "а",
+  "без",
+  "бы",
+  "в",
+  "вам",
+  "вас",
+  "ваш",
+  "ваша",
+  "ваше",
+  "ваши",
+  "во",
+  "где",
+  "да",
+  "дай",
+  "для",
+  "до",
+  "его",
+  "ее",
+  "есть",
+  "если",
+  "из",
+  "или",
+  "как",
+  "какая",
+  "какие",
+  "какой",
+  "какую",
+  "каталог",
+  "ли",
+  "мне",
+  "можно",
+  "мой",
+  "моя",
+  "мы",
+  "на",
+  "найди",
+  "нам",
+  "нас",
+  "не",
+  "нет",
+  "но",
+  "нужен",
+  "нужна",
+  "нужно",
+  "о",
+  "об",
+  "от",
+  "по",
+  "покажи",
+  "позиции",
+  "продукт",
+  "продукты",
+  "с",
+  "сколько",
+  "стоит",
+  "такие",
+  "товар",
+  "товара",
+  "товаров",
+  "товары",
+  "ты",
+  "тебя",
+  "у",
+  "что",
+  "это",
+  "я",
+  "a",
+  "about",
+  "an",
+  "and",
+  "any",
+  "are",
+  "catalog",
+  "do",
+  "find",
+  "for",
+  "have",
+  "how",
+  "in",
+  "is",
+  "it",
+  "list",
+  "me",
+  "of",
+  "on",
+  "price",
+  "product",
+  "products",
+  "show",
+  "stock",
+  "the",
+  "there",
+  "to",
+  "what",
+  "with",
+  "you",
+]);
+const categoryHints = [
+  {
+    category: "спорт",
+    terms: [
+      "спорт",
+      "фитнес",
+      "гантел",
+      "тренаж",
+      "пресс",
+      "ролик",
+      "коврик",
+      "мяч",
+      "sport",
+      "fitness",
+    ],
+  },
+  {
+    category: "дом",
+    terms: [
+      "дом",
+      "кухн",
+      "кружк",
+      "термокруж",
+      "посуда",
+      "house",
+      "home",
+      "kitchen",
+      "mug",
+    ],
+  },
+  {
+    category: "канцеляр",
+    terms: [
+      "канцел",
+      "стикер",
+      "ручк",
+      "блокнот",
+      "бумаг",
+      "office",
+      "stationery",
+      "sticker",
+    ],
+  },
+];
 const sourceModeConfig = {
   "extra high": {
     label: "Extra high",
@@ -120,7 +266,42 @@ function isRussianText(text) {
 }
 
 function normalizeQueryText(text) {
-  return getString(text).toLowerCase().replace(/ё/g, "е");
+  return getString(text)
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/ё/g, "е");
+}
+
+function tokenizeSearchText(text) {
+  return normalizeQueryText(text).match(/[\p{L}\p{N}]+/gu) || [];
+}
+
+function getTermRoot(term) {
+  const normalizedTerm = normalizeQueryText(term);
+
+  if (normalizedTerm.length < 5) {
+    return normalizedTerm;
+  }
+
+  return normalizedTerm.replace(
+    /(иями|ями|ами|ого|ему|ому|ыми|ими|ая|яя|ое|ее|ые|ие|ый|ий|ой|ам|ям|ах|ях|ов|ев|ом|ем|а|я|ы|и|у|ю|е|о)$/u,
+    "",
+  );
+}
+
+function getTermVariants(term) {
+  return unique([normalizeQueryText(term), getTermRoot(term)]).filter(
+    (variant) => variant.length > 1,
+  );
+}
+
+function normalizedTextIncludesTerm(text, term) {
+  const normalizedText = normalizeQueryText(text);
+
+  return getTermVariants(term).some((variant) =>
+    normalizedText.includes(variant),
+  );
 }
 
 function isGreetingQuery(text) {
@@ -160,9 +341,31 @@ function isCapabilityQuery(text) {
 function isProductQuery(text) {
   const normalizedText = normalizeQueryText(text);
 
-  return /(товар|продукт|ассортимент|каталог|позици|наличи|цена|стоимост|price|product|catalog|stock)/.test(
+  return /(товар|продукт|ассортимент|каталог|позици|наличи|цена|стоимост|артикул|бренд|остат|склад|price|product|catalog|stock|sku|brand)/.test(
     normalizedText,
   );
+}
+
+function isAvailabilityQuery(text) {
+  const normalizedText = normalizeQueryText(text);
+
+  return /(у тебя есть|есть ли|есть\??|в наличии|наличи|остат|найди|покажи|ищу|подбери|available|in stock|do you have|have any|find|show)/.test(
+    normalizedText,
+  );
+}
+
+function isProductListQuery(text) {
+  const normalizedText = normalizeQueryText(text);
+
+  return /(какие\s+(товар|продукт|позици)|что\s+(есть|в наличии)|ассортимент|каталог|список\s+(товар|продукт|позици)|list\s+(products|items)|catalog)/.test(
+    normalizedText,
+  );
+}
+
+function isPriceQuery(text) {
+  const normalizedText = normalizeQueryText(text);
+
+  return /(цена|стоимост|сколько стоит|price|cost)/.test(normalizedText);
 }
 
 function getKnowledgeSourceLabels(knowledgeContext) {
@@ -177,14 +380,6 @@ function getKnowledgeSourceLabels(knowledgeContext) {
   ).slice(0, fallbackSourceLimit);
 }
 
-function extractKnowledgeRows(knowledgeText) {
-  return getString(knowledgeText)
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.startsWith("- ") && line.length > 2)
-    .slice(0, fallbackRowLimit);
-}
-
 function formatList(values) {
   return values.join(", ");
 }
@@ -193,8 +388,12 @@ function buildSafeFallbackReply(context, knowledgeContext) {
   const inboundText = getString(context.inboundMessage.text);
   const isRussian = isRussianText(inboundText);
   const sourceLabels = getKnowledgeSourceLabels(knowledgeContext);
-  const rows = extractKnowledgeRows(knowledgeContext.text);
   const hasKnowledge = Boolean(getString(knowledgeContext.text));
+  const directReply = buildDirectTelegramReply(context, knowledgeContext);
+
+  if (directReply?.text) {
+    return directReply.text;
+  }
 
   if (isGreetingQuery(inboundText)) {
     if (isRussian) {
@@ -236,12 +435,6 @@ function buildSafeFallbackReply(context, knowledgeContext) {
     return hasKnowledge
       ? "The connected sources do not contain a clear product list for this question. Please specify the product name or add a product table."
       : "This bot does not have connected product data yet. Add a table or source with products.";
-  }
-
-  if (rows.length > 0) {
-    return isRussian
-      ? `По подключенным источникам нашел:\n${rows.join("\n")}`
-      : `I found this in the connected knowledge:\n${rows.join("\n")}`;
   }
 
   if (hasKnowledge) {
@@ -378,9 +571,15 @@ function getRowCellValue(row, column, index) {
   return row[columnId] ?? row[columnLabel] ?? row[String(index)] ?? "";
 }
 
-function getSearchTerms(text) {
-  return unique(getString(text).toLowerCase().match(/[\p{L}\p{N}]+/gu) || [])
+function getSearchTerms(text, excludedLabels = []) {
+  const excludedTerms = new Set(
+    excludedLabels.flatMap((label) => tokenizeSearchText(label)),
+  );
+
+  return unique(tokenizeSearchText(text))
     .filter((term) => term.length > 2)
+    .filter((term) => !searchStopWords.has(term))
+    .filter((term) => !excludedTerms.has(term))
     .slice(0, 24);
 }
 
@@ -389,12 +588,723 @@ function getRelevanceScore(text, searchTerms) {
     return 0;
   }
 
-  const searchableText = getString(text).toLowerCase();
+  const searchableText = normalizeQueryText(text);
 
   return searchTerms.reduce(
-    (score, term) => score + (searchableText.includes(term) ? 1 : 0),
+    (score, term) =>
+      score +
+      (getTermVariants(term).some((variant) => searchableText.includes(variant))
+        ? 1
+        : 0),
     0,
   );
+}
+
+function getColumnRole(label) {
+  const normalizedLabel = normalizeQueryText(label);
+
+  if (/(sku|артикул|код)/.test(normalizedLabel)) {
+    return "sku";
+  }
+
+  if (/(^id$|id товара|product id|product_id)/.test(normalizedLabel)) {
+    return "id";
+  }
+
+  if (/(бренд|brand|maker|manufacturer)/.test(normalizedLabel)) {
+    return "brand";
+  }
+
+  if (/(категор|category|раздел|group)/.test(normalizedLabel)) {
+    return "category";
+  }
+
+  if (/(цена продаж|цена|стоимост|price|sale price)/.test(normalizedLabel)) {
+    return "price";
+  }
+
+  if (/(остат|налич|stock|quantity|qty|количество|кол-во)/.test(normalizedLabel)) {
+    return "stock";
+  }
+
+  if (/(статус|status)/.test(normalizedLabel)) {
+    return "status";
+  }
+
+  if (/(рейтинг|rating)/.test(normalizedLabel)) {
+    return "rating";
+  }
+
+  if (/(марж|margin)/.test(normalizedLabel)) {
+    return "margin";
+  }
+
+  if (/(поставщик|supplier|vendor)/.test(normalizedLabel)) {
+    return "supplier";
+  }
+
+  if (/(себестоим|cost)/.test(normalizedLabel)) {
+    return "cost";
+  }
+
+  if (/(назван|наимен|товар|продукт|product|item|name|title)/.test(normalizedLabel)) {
+    return "name";
+  }
+
+  return "detail";
+}
+
+function getRowFields(row, columns) {
+  if (columns.length > 0) {
+    return columns
+      .map((column, index) => {
+        const label = getColumnLabel(column, index);
+        const value = stringifyCellValue(getRowCellValue(row, column, index));
+
+        return {
+          label,
+          role: getColumnRole(label),
+          value,
+        };
+      })
+      .filter((field) => field.value);
+  }
+
+  if (isRecord(row?.cells)) {
+    return Object.entries(row.cells)
+      .map(([label, value]) => ({
+        label,
+        role: getColumnRole(label),
+        value: stringifyCellValue(value),
+      }))
+      .filter((field) => field.value);
+  }
+
+  if (isRecord(row?.values)) {
+    return Object.entries(row.values)
+      .map(([label, value]) => ({
+        label,
+        role: getColumnRole(label),
+        value: stringifyCellValue(value),
+      }))
+      .filter((field) => field.value);
+  }
+
+  if (isRecord(row)) {
+    return Object.entries(row)
+      .filter(([key]) => key !== "id")
+      .map(([label, value]) => ({
+        label,
+        role: getColumnRole(label),
+        value: stringifyCellValue(value),
+      }))
+      .filter((field) => field.value);
+  }
+
+  const value = stringifyCellValue(row);
+
+  return value
+    ? [
+        {
+          label: "Value",
+          role: "detail",
+          value,
+        },
+      ]
+    : [];
+}
+
+function getFieldValue(fields, roles) {
+  const roleSet = new Set(roles);
+  const field = fields.find((entry) => roleSet.has(entry.role));
+
+  return field?.value || "";
+}
+
+function getFieldValues(fields, roles) {
+  const roleSet = new Set(roles);
+
+  return fields
+    .filter((entry) => roleSet.has(entry.role))
+    .map((entry) => entry.value)
+    .filter(Boolean);
+}
+
+function getDisplayName(rowInfo) {
+  return (
+    getFieldValue(rowInfo.fields, ["name"]) ||
+    getFieldValue(rowInfo.fields, ["sku"]) ||
+    getFieldValue(rowInfo.fields, ["id"]) ||
+    rowInfo.fields[0]?.value ||
+    "Позиция"
+  );
+}
+
+function createSearchableTable(source, sourceKind) {
+  const tableData =
+    sourceKind === "general" && isRecord(source.data?.table)
+      ? source.data.table
+      : source;
+  const columns = Array.isArray(tableData.columns) ? tableData.columns : [];
+  const rows = Array.isArray(tableData.rows) ? tableData.rows : [];
+  const mode = normalizeSourceMode(source.mode);
+
+  if (rows.length === 0) {
+    return null;
+  }
+
+  return {
+    id: `${sourceKind}:${source.id}`,
+    name: source.name,
+    type: source.type || "table",
+    mode,
+    priority: sourceModeConfig[mode].priority,
+    sheetName: source.sheetName || tableData.sheetName || "Sheet 1",
+    columns,
+    rows,
+  };
+}
+
+function collectSearchableTables(generalSources, tables) {
+  return [
+    ...generalSources
+      .filter((source) => source.type === "table" && isRecord(source.data?.table))
+      .map((source) => createSearchableTable(source, "general")),
+    ...tables.map((table) => createSearchableTable(table, "table")),
+  ].filter(Boolean);
+}
+
+function getSearchableRows(knowledgeContext) {
+  const searchableTables = Array.isArray(knowledgeContext?.searchableTables)
+    ? knowledgeContext.searchableTables
+    : [];
+
+  return searchableTables.flatMap((table) =>
+    table.rows
+      .map((row, index) => {
+        const fields = getRowFields(row, table.columns);
+        const rowText = normalizeRowForPrompt(row, table.columns);
+
+        if (!rowText || fields.length === 0) {
+          return null;
+        }
+
+        return {
+          tableId: table.id,
+          tableName: table.name,
+          priority: table.priority,
+          index,
+          fields,
+          rowText,
+          nameText: getFieldValues(fields, ["name"]).join(" "),
+          brandText: getFieldValues(fields, ["brand"]).join(" "),
+          skuText: getFieldValues(fields, ["sku"]).join(" "),
+          idText: getFieldValues(fields, ["id"]).join(" "),
+          categoryText: getFieldValues(fields, ["category"]).join(" "),
+          statusText: getFieldValues(fields, ["status"]).join(" "),
+          stockText: getFieldValues(fields, ["stock"]).join(" "),
+        };
+      })
+      .filter(Boolean),
+  );
+}
+
+function hasStrictSearchTerm(term) {
+  return /[a-z0-9]/i.test(term) || term.length >= 6;
+}
+
+function getWeightedTermMatch(text, term, weight) {
+  return normalizedTextIncludesTerm(text, term) ? weight : 0;
+}
+
+function scoreProductRow(rowInfo, searchTerms) {
+  let score = 0;
+  const matchedTerms = [];
+
+  searchTerms.forEach((term) => {
+    const termScore =
+      getWeightedTermMatch(rowInfo.skuText, term, 6) ||
+      getWeightedTermMatch(rowInfo.idText, term, 6) ||
+      getWeightedTermMatch(rowInfo.nameText, term, 5) ||
+      getWeightedTermMatch(rowInfo.brandText, term, 4) ||
+      getWeightedTermMatch(rowInfo.categoryText, term, 2) ||
+      getWeightedTermMatch(rowInfo.rowText, term, 1);
+
+    if (termScore > 0) {
+      score += termScore;
+      matchedTerms.push(term);
+    }
+  });
+
+  if (
+    searchTerms.length > 1 &&
+    searchTerms.every((term) => normalizedTextIncludesTerm(rowInfo.nameText, term))
+  ) {
+    score += searchTerms.length * 2;
+  }
+
+  return {
+    ...rowInfo,
+    score,
+    matchedTerms,
+    matchRatio:
+      searchTerms.length === 0 ? 0 : matchedTerms.length / searchTerms.length,
+  };
+}
+
+function isExactProductMatch(scoredRow, searchTerms) {
+  if (searchTerms.length === 0 || scoredRow.score < directProductMinScore) {
+    return false;
+  }
+
+  const strictTerms = searchTerms.filter(hasStrictSearchTerm);
+  const matchedStrictTerms = strictTerms.every((term) =>
+    scoredRow.matchedTerms.includes(term),
+  );
+
+  return (
+    matchedStrictTerms &&
+    scoredRow.matchRatio >=
+      (searchTerms.length <= 2 ? directProductMinMatchRatio : 0.67)
+  );
+}
+
+function rankProductRows(rows, searchTerms) {
+  return rows
+    .map((row) => scoreProductRow(row, searchTerms))
+    .sort((left, right) => {
+      if (right.score !== left.score) {
+        return right.score - left.score;
+      }
+
+      if (right.priority !== left.priority) {
+        return right.priority - left.priority;
+      }
+
+      if (left.tableName !== right.tableName) {
+        return left.tableName.localeCompare(right.tableName);
+      }
+
+      return left.index - right.index;
+    });
+}
+
+function inferQueryCategory(text, searchTerms) {
+  const queryText = [text, ...searchTerms].join(" ");
+
+  return categoryHints.find((hint) =>
+    hint.terms.some((term) => normalizedTextIncludesTerm(queryText, term)),
+  );
+}
+
+function rowMatchesCategory(rowInfo, categoryHint) {
+  if (!categoryHint) {
+    return false;
+  }
+
+  return (
+    normalizedTextIncludesTerm(rowInfo.categoryText, categoryHint.category) ||
+    categoryHint.terms.some((term) =>
+      normalizedTextIncludesTerm(rowInfo.categoryText, term),
+    )
+  );
+}
+
+function parseStockNumber(stockText) {
+  const match = getString(stockText).replace(/\s/g, "").match(/-?\d+/);
+
+  return match ? Number(match[0]) : null;
+}
+
+function isLikelyAvailable(rowInfo) {
+  const normalizedStatus = normalizeQueryText(rowInfo.statusText);
+  const stockNumber = parseStockNumber(rowInfo.stockText);
+
+  if (/(неактив|inactive|disabled|archived)/.test(normalizedStatus)) {
+    return false;
+  }
+
+  return stockNumber === null || stockNumber > 0;
+}
+
+function sortAvailableRows(left, right) {
+  const leftAvailable = isLikelyAvailable(left) ? 1 : 0;
+  const rightAvailable = isLikelyAvailable(right) ? 1 : 0;
+
+  if (rightAvailable !== leftAvailable) {
+    return rightAvailable - leftAvailable;
+  }
+
+  if (right.priority !== left.priority) {
+    return right.priority - left.priority;
+  }
+
+  return left.index - right.index;
+}
+
+function getAlternativeRows(rows, rankedRows, categoryHint, exactRows) {
+  const exactRowKeys = new Set(
+    exactRows.map((row) => `${row.tableId}:${row.index}`),
+  );
+  const byCategory = categoryHint
+    ? rows
+        .filter((row) => !exactRowKeys.has(`${row.tableId}:${row.index}`))
+        .filter((row) => rowMatchesCategory(row, categoryHint))
+        .sort(sortAvailableRows)
+    : [];
+
+  if (byCategory.length > 0) {
+    return byCategory.slice(0, directProductAlternativeLimit);
+  }
+
+  const partialMatches = rankedRows
+    .filter((row) => row.score > 0)
+    .filter((row) => !exactRowKeys.has(`${row.tableId}:${row.index}`))
+    .slice(0, directProductAlternativeLimit);
+
+  if (partialMatches.length > 0) {
+    return partialMatches;
+  }
+
+  return rows.sort(sortAvailableRows).slice(0, directProductAlternativeLimit);
+}
+
+function getRequestedItemLabel(text, sourceLabels) {
+  let label = getString(text);
+
+  sourceLabels.forEach((sourceLabel) => {
+    const escapedLabel = sourceLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+    label = label.replace(new RegExp(escapedLabel, "gi"), " ");
+  });
+
+  return (
+    label
+      .replace(/(у тебя есть|есть ли|в наличии|найди|покажи|подбери|ищу)/gi, " ")
+      .replace(/(какая цена|сколько стоит|цена|стоимость|товар|товары|продукт|каталог|ассортимент)/gi, " ")
+      .replace(/[?!.,;:]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim() || "эту позицию"
+  );
+}
+
+function formatProductRow(rowInfo) {
+  const name = getDisplayName(rowInfo);
+  const sku = getFieldValue(rowInfo.fields, ["sku"]);
+  const productId = getFieldValue(rowInfo.fields, ["id"]);
+  const brand = getFieldValue(rowInfo.fields, ["brand"]);
+  const category = getFieldValue(rowInfo.fields, ["category"]);
+  const price = getFieldValue(rowInfo.fields, ["price"]);
+  const stock = getFieldValue(rowInfo.fields, ["stock"]);
+  const status = getFieldValue(rowInfo.fields, ["status"]);
+  const details = [];
+
+  if (sku && !normalizeQueryText(name).includes(normalizeQueryText(sku))) {
+    details.push(`арт. ${sku}`);
+  } else if (
+    productId &&
+    !normalizeQueryText(name).includes(normalizeQueryText(productId))
+  ) {
+    details.push(`ID ${productId}`);
+  }
+
+  if (brand && !normalizeQueryText(name).includes(normalizeQueryText(brand))) {
+    details.push(brand);
+  }
+
+  if (category) {
+    details.push(category);
+  }
+
+  if (price) {
+    details.push(`цена: ${price}`);
+  }
+
+  if (stock) {
+    details.push(`остаток: ${stock}`);
+  }
+
+  if (status) {
+    details.push(`статус: ${status}`);
+  }
+
+  return details.length > 0 ? `${name} (${details.join(", ")})` : name;
+}
+
+function formatProductBullets(rows) {
+  return rows.map((row) => `- ${formatProductRow(row)}`).join("\n");
+}
+
+function buildDirectCapabilityReply(context, knowledgeContext) {
+  const inboundText = getString(context.inboundMessage.text);
+  const isRussian = isRussianText(inboundText);
+  const sourceLabels = getKnowledgeSourceLabels(knowledgeContext);
+  const hasProductRows = getSearchableRows(knowledgeContext).length > 0;
+
+  if (isRussian) {
+    if (sourceLabels.length === 0) {
+      return "Пока источники не подключены. Когда владелец добавит таблицу, текст или документ, я смогу отвечать по этим данным и честно скажу, если ответа там нет.";
+    }
+
+    const productAbility = hasProductRows
+      ? " По товарам могу быстро проверить наличие, цену, артикул, остаток и подобрать похожие позиции."
+      : "";
+
+    return `Я работаю по подключенным источникам: ${formatList(sourceLabels)}.${productAbility} Напишите название, бренд, артикул, категорию или вопрос по тексту.`;
+  }
+
+  if (sourceLabels.length === 0) {
+    return "No sources are connected yet. Once the owner adds a table, text, or document, I can answer from that data and say when it is missing.";
+  }
+
+  const productAbility = hasProductRows
+    ? " For products, I can check availability, price, SKU, stock, and suggest close alternatives."
+    : "";
+
+  return `I work from connected sources: ${formatList(sourceLabels)}.${productAbility} Send a name, brand, SKU, category, or a question about the text.`;
+}
+
+function buildDirectGreetingReply(context, knowledgeContext) {
+  const inboundText = getString(context.inboundMessage.text);
+  const isRussian = isRussianText(inboundText);
+  const sourceLabels = getKnowledgeSourceLabels(knowledgeContext);
+
+  if (isRussian) {
+    return sourceLabels.length > 0
+      ? `Привет! Могу помочь по подключенным источникам: ${formatList(sourceLabels)}. Спросите товар, цену, остаток или задайте вопрос по тексту.`
+      : "Привет! Пока источники не подключены, поэтому фактических ответов по базе у меня еще нет.";
+  }
+
+  return sourceLabels.length > 0
+    ? `Hi! I can help with connected sources: ${formatList(sourceLabels)}. Ask about a product, price, stock, or text source.`
+    : "Hi! No sources are connected yet, so I do not have factual database answers.";
+}
+
+function buildProductListReply(rows, sourceLabels, isRussian) {
+  const topRows = [...rows]
+    .sort(sortAvailableRows)
+    .slice(0, directProductListLimit);
+  const russianSourceText =
+    sourceLabels.length > 0
+      ? `источниках ${formatList(sourceLabels)}`
+      : "подключенной базе";
+  const englishSourceText =
+    sourceLabels.length > 0
+      ? `sources ${formatList(sourceLabels)}`
+      : "the connected database";
+  const moreCount = Math.max(0, rows.length - topRows.length);
+
+  if (isRussian) {
+    return [
+      `В ${russianSourceText} сейчас ${rows.length} позиций. Вот несколько:`,
+      formatProductBullets(topRows),
+      moreCount > 0
+        ? `Еще ${moreCount}. Могу сузить по названию, бренду, артикулу или категории.`
+        : "Могу проверить конкретную позицию по названию, бренду или артикулу.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  return [
+    `I found ${rows.length} items in ${englishSourceText}. Here are a few:`,
+    formatProductBullets(topRows),
+    moreCount > 0
+      ? `${moreCount} more. I can narrow this by name, brand, SKU, or category.`
+      : "I can check a specific item by name, brand, or SKU.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function buildProductMatchReply(exactRows, isRussian) {
+  const visibleRows = exactRows.slice(0, directProductMatchLimit);
+  const hiddenCount = Math.max(0, exactRows.length - visibleRows.length);
+
+  if (isRussian) {
+    if (visibleRows.length === 1) {
+      return `Да, нашел: ${formatProductRow(visibleRows[0])}.`;
+    }
+
+    return [
+      `Нашел ${exactRows.length} подходящие позиции:`,
+      formatProductBullets(visibleRows),
+      hiddenCount > 0 ? `Еще ${hiddenCount}. Уточните название или артикул.` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  if (visibleRows.length === 1) {
+    return `Yes, I found it: ${formatProductRow(visibleRows[0])}.`;
+  }
+
+  return [
+    `I found ${exactRows.length} matching items:`,
+    formatProductBullets(visibleRows),
+    hiddenCount > 0 ? `${hiddenCount} more. Please narrow by name or SKU.` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function buildProductNotFoundReply({
+  requestedItemLabel,
+  alternatives,
+  categoryHint,
+  isRussian,
+}) {
+  const categoryAlternatives =
+    categoryHint &&
+    alternatives.some((row) => rowMatchesCategory(row, categoryHint));
+  const alternativeIntro = categoryAlternatives
+    ? "Из похожего есть:"
+    : "Из доступного каталога могу предложить:";
+
+  if (isRussian) {
+    return [
+      `${requestedItemLabel} в подключенной базе не нашел.`,
+      alternatives.length > 0 ? alternativeIntro : "",
+      alternatives.length > 0 ? formatProductBullets(alternatives) : "",
+      alternatives.length > 0
+        ? "Могу поискать точнее по артикулу, бренду или категории."
+        : "Уточните название, бренд или артикул, либо добавьте эту позицию в источник.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  return [
+    `I did not find ${requestedItemLabel} in the connected database.`,
+    alternatives.length > 0 ? "Available alternatives:" : "",
+    alternatives.length > 0 ? formatProductBullets(alternatives) : "",
+    alternatives.length > 0
+      ? "I can search more precisely by SKU, brand, or category."
+      : "Please clarify the name, brand, or SKU, or add this item to the source.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function buildDirectProductReply(context, knowledgeContext) {
+  const inboundText = getString(context.inboundMessage.text);
+  const isRussian = isRussianText(inboundText);
+  const sourceLabels = getKnowledgeSourceLabels(knowledgeContext);
+  const rows = getSearchableRows(knowledgeContext);
+  const productSourceLabels = unique(rows.map((row) => row.tableName)).slice(
+    0,
+    fallbackSourceLimit,
+  );
+  const searchTerms = getSearchTerms(inboundText, sourceLabels);
+  const categoryHint = inferQueryCategory(inboundText, searchTerms);
+  const hasProductIntent =
+    isProductQuery(inboundText) ||
+    isProductListQuery(inboundText) ||
+    isPriceQuery(inboundText) ||
+    isAvailabilityQuery(inboundText);
+
+  if (rows.length === 0) {
+    if (!hasProductIntent || getString(knowledgeContext.text)) {
+      return null;
+    }
+
+    return {
+      kind: "product_no_table",
+      text: isRussian
+        ? "Пока к этому боту не подключена таблица товаров. Добавьте товарную базу или источник с позициями."
+        : "No product table is connected yet. Add a product database or source with items.",
+      metadata: {
+        searchTerms,
+      },
+    };
+  }
+
+  const rankedRows = rankProductRows(rows, searchTerms);
+  const exactRows = rankedRows.filter((row) =>
+    isExactProductMatch(row, searchTerms),
+  );
+
+  if (searchTerms.length > 0 && exactRows.length > 0) {
+    return {
+      kind: "product_match",
+      text: buildProductMatchReply(exactRows, isRussian),
+      metadata: {
+        searchTerms,
+        matchedRows: exactRows.length,
+      },
+    };
+  }
+
+  if (isProductListQuery(inboundText) && searchTerms.length === 0) {
+    return {
+      kind: "product_list",
+      text: buildProductListReply(rows, productSourceLabels, isRussian),
+      metadata: {
+        listedRows: Math.min(rows.length, directProductListLimit),
+      },
+    };
+  }
+
+  const shouldAnswerMissingProduct =
+    hasProductIntent &&
+    searchTerms.length > 0 &&
+    (isProductQuery(inboundText) ||
+      isPriceQuery(inboundText) ||
+      categoryHint ||
+      searchTerms.length > 1 ||
+      searchTerms.some(hasStrictSearchTerm));
+
+  if (!shouldAnswerMissingProduct) {
+    return null;
+  }
+
+  const alternatives = getAlternativeRows(
+    rows,
+    rankedRows,
+    categoryHint,
+    exactRows,
+  );
+
+  return {
+    kind: "product_not_found",
+    text: buildProductNotFoundReply({
+      requestedItemLabel: getRequestedItemLabel(inboundText, sourceLabels),
+      alternatives,
+      categoryHint,
+      isRussian,
+    }),
+    metadata: {
+      searchTerms,
+      alternatives: alternatives.length,
+      inferredCategory: categoryHint?.category || null,
+    },
+  };
+}
+
+function buildDirectTelegramReply(context, knowledgeContext) {
+  const inboundText = getString(context.inboundMessage.text);
+
+  if (!inboundText) {
+    return null;
+  }
+
+  if (isGreetingQuery(inboundText)) {
+    return {
+      kind: "greeting",
+      text: buildDirectGreetingReply(context, knowledgeContext),
+      metadata: {},
+    };
+  }
+
+  if (isCapabilityQuery(inboundText)) {
+    return {
+      kind: "capability",
+      text: buildDirectCapabilityReply(context, knowledgeContext),
+      metadata: {},
+    };
+  }
+
+  return buildDirectProductReply(context, knowledgeContext);
 }
 
 function getKnowledgeTextCandidates(data) {
@@ -486,7 +1396,11 @@ function formatTableRows(table, queryText, maxRows) {
       relevance: getRelevanceScore(rowText, searchTerms),
     };
   });
-  const selectedRows = scoredRows
+  const rowsForSelection =
+    searchTerms.length > 0
+      ? scoredRows.filter((row) => row.relevance > 0)
+      : scoredRows;
+  const selectedRows = rowsForSelection
     .sort((left, right) => {
       if (right.relevance !== left.relevance) {
         return right.relevance - left.relevance;
@@ -503,7 +1417,9 @@ function formatTableRows(table, queryText, maxRows) {
       ? `Relevant rows:\n${selectedRows
           .map((row) => `- ${row.rowText}`)
           .join("\n")}`
-      : "No rows available.",
+      : searchTerms.length > 0
+        ? "No matching rows for the current query."
+        : "No rows available.",
   ]
     .filter(Boolean)
     .join("\n");
@@ -568,6 +1484,8 @@ function createKnowledgeEntry(source, queryText, sourceKind) {
 
 function buildKnowledgeContext(generalSources, tables, queryText) {
   const maxContextChars = getTokenBudgetChars(env.ai.maxKnowledgeContextTokens);
+  const searchTerms = getSearchTerms(queryText);
+  const searchableTables = collectSearchableTables(generalSources, tables);
   const entries = [
     ...generalSources.map((source) =>
       createKnowledgeEntry(source, queryText, "general"),
@@ -576,11 +1494,15 @@ function buildKnowledgeContext(generalSources, tables, queryText) {
   ]
     .filter((entry) => getString(entry.body))
     .sort((left, right) => {
+      if (searchTerms.length > 0 && right.relevance !== left.relevance) {
+        return right.relevance - left.relevance;
+      }
+
       if (right.priority !== left.priority) {
         return right.priority - left.priority;
       }
 
-      if (right.relevance !== left.relevance) {
+      if (searchTerms.length === 0 && right.relevance !== left.relevance) {
         return right.relevance - left.relevance;
       }
 
@@ -623,6 +1545,7 @@ function buildKnowledgeContext(generalSources, tables, queryText) {
     })),
     sourceCount: sections.length,
     estimatedTokens: estimateTokensFromText(sections.join("\n\n")),
+    searchableTables,
   };
 }
 
@@ -667,7 +1590,10 @@ function buildSystemPrompt(context, knowledgeContext, memoryTopic) {
     "Return only the final user-visible answer.",
     "Never output hidden reasoning, chain-of-thought, analysis, XML tags, or <think> tags.",
     "Answer naturally in the user's language when possible.",
-    "Be concise, helpful, and honest. Do not mention internal systems, queues, database tables, Redis, BullMQ, Groq, or Telegram webhook internals.",
+    "Be concise, helpful, and honest. Do not repeat the source-boundary disclaimer in every answer; mention it when the user asks about capabilities or when information is missing.",
+    "For product questions, search the connected rows by name, brand, SKU, category, price, and stock. If there is no exact match, say so clearly and suggest close alternatives only when the connected context supports them.",
+    "Do not dump every field from a product row. Prefer a compact answer with name, SKU/article, price, stock, and status when present.",
+    "Do not mention internal systems, queues, database tables, Redis, BullMQ, Groq, or Telegram webhook internals.",
     "Use connected knowledge when it is relevant. Source priority is Extra high > High > Medium > Low; if sources conflict, follow the higher priority source.",
   ];
 
@@ -1087,6 +2013,87 @@ async function markSkippedRun(context, reason, jobMeta) {
   });
 }
 
+async function sendDirectTelegramReply({
+  context,
+  knowledgeContext,
+  directReply,
+  botToken,
+  jobData,
+  jobMeta,
+}) {
+  const replyText = fitTelegramMessageText(directReply.text);
+  const completionTokensEstimate = estimateTokensFromText(replyText);
+  const replyRunId = await telegramAiReplyModel.insertAiRun({
+    context,
+    runType: "telegram_reply",
+    jobId: jobMeta.id || null,
+    promptTokensEstimate: 0,
+    completionTokensEstimate,
+    totalTokensEstimate: completionTokensEstimate,
+    maxPromptTokens: 0,
+    maxCompletionTokens: 0,
+    knowledgeSourceCount: knowledgeContext.sourceCount,
+    metadata: {
+      telegramUpdateId: jobData.telegramUpdateId || null,
+      directReply: {
+        kind: directReply.kind,
+        ...directReply.metadata,
+      },
+      skippedGroq: true,
+      skippedMemoryUpdate: true,
+      knowledgeSources: knowledgeContext.entries,
+    },
+  });
+
+  try {
+    const sentMessage = await sendTelegramMessage(botToken, {
+      chatId: context.conversation.externalConversationId,
+      text: replyText,
+    });
+    const outboundMessageId =
+      await telegramAiReplyModel.insertOutboundTelegramMessage({
+        context,
+        telegramMessage: sentMessage,
+        text: replyText,
+        aiMetadata: {
+          provider: "deterministic",
+          directReplyKind: directReply.kind,
+          jobId: jobMeta.id || null,
+          promptTokensEstimate: 0,
+          completionTokensEstimate,
+          knowledgeSourceCount: knowledgeContext.sourceCount,
+          skippedGroq: true,
+          skippedMemoryUpdate: true,
+        },
+      });
+
+    await telegramAiReplyModel.updateAiRun(replyRunId, {
+      status: "succeeded",
+      outboundMessageId,
+      completionTokensEstimate,
+      totalTokensEstimate: completionTokensEstimate,
+      metadata: {
+        directReplySent: true,
+      },
+    });
+
+    return {
+      sent: Boolean(outboundMessageId),
+      outboundMessageId,
+      knowledgeSourceCount: knowledgeContext.sourceCount,
+      directReplyKind: directReply.kind,
+      memoryTopicId: null,
+    };
+  } catch (error) {
+    await telegramAiReplyModel.updateAiRun(replyRunId, {
+      status: "failed",
+      error: getErrorMessage(error),
+    });
+
+    throw error;
+  }
+}
+
 async function processTelegramAiReplyJob(jobData, jobMeta = {}) {
   const context = await telegramAiReplyModel.getTelegramAiReplyContext({
     integrationId: jobData.integrationId,
@@ -1115,12 +2122,25 @@ async function processTelegramAiReplyJob(jobData, jobMeta = {}) {
   }
 
   const botToken = decryptSecret(context.integration.encryptedToken);
-  const [history, knowledgeContext, activeMemoryTopic] = await Promise.all([
+  const knowledgeContext = await loadKnowledgeContext(context);
+  const directReply = buildDirectTelegramReply(context, knowledgeContext);
+
+  if (directReply) {
+    return sendDirectTelegramReply({
+      context,
+      knowledgeContext,
+      directReply,
+      botToken,
+      jobData,
+      jobMeta,
+    });
+  }
+
+  const [history, activeMemoryTopic] = await Promise.all([
     telegramAiReplyModel.listConversationMessages(
       context.conversation.id,
       env.ai.maxHistoryMessages,
     ),
-    loadKnowledgeContext(context),
     telegramAiReplyModel.getActiveConversationMemoryTopic(context),
   ]);
   const prompt = buildGroqMessages(
